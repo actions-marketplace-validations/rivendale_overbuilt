@@ -1,0 +1,79 @@
+name: overbuilt
+description: Report-only hygiene checks for AI-assisted repositories (tests, rules, and optional local visitor-copy scan).
+
+inputs:
+  base:
+    description: Git base ref to compare HEAD against (defaults to origin/<base_ref> on PRs, else main).
+    required: false
+    default: ""
+  strict:
+    description: Set to "true" to fail the step when any check flags something (default report-only).
+    required: false
+    default: "false"
+  words_targets:
+    description: Optional newline-separated repo-relative HTML/Markdown files to scan with `overbuilt words --local-only`.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Run overbuilt report
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_BASE: ${{ inputs.base }}
+        PR_BASE: ${{ github.base_ref }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        WORDS_TARGETS: ${{ inputs.words_targets }}
+      run: |
+        set -euo pipefail
+        base_ref="${INPUT_BASE}"
+        if [ -z "${base_ref}" ]; then
+          if [ -n "${PR_BASE}" ]; then
+            base_ref="origin/${PR_BASE}"
+          else
+            base_ref="main"
+          fi
+        fi
+
+        strict_args=()
+        if [ "${INPUT_STRICT}" = "true" ]; then
+          strict_args=(--strict)
+        fi
+
+        stop_token=$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+        status=0
+        run_check() {
+          local out rc=0
+          out=$(PYTHONPATH="${ACTION_PATH}" python3 -P -m overbuilt "$@" 2>&1) || rc=$?
+          printf '::stop-commands::%s\n%s\n::%s::\n' "${stop_token}" "${out}" "${stop_token}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf '%s\n' "${out}" | sed 's/^/    /' >> "${GITHUB_STEP_SUMMARY}"
+            printf '\n' >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          if [ "${rc}" -gt "${status}" ]; then
+            status="${rc}"
+          fi
+        }
+
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          printf '### overbuilt report\n\n' >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+        run_check tests --base "${base_ref}" "${strict_args[@]}"
+        run_check rules "${strict_args[@]}"
+
+        if [ -n "${WORDS_TARGETS}" ]; then
+          targets=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [ -n "${line}" ] && targets+=("${line}")
+          done <<< "${WORDS_TARGETS}"
+          if [ "${#targets[@]}" -gt 0 ]; then
+            run_check words --local-only "${strict_args[@]}" -- "${targets[@]}"
+          fi
+        fi
+
+        exit "${status}"

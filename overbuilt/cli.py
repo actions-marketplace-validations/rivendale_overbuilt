@@ -5,12 +5,17 @@ import argparse
 import json
 import sys
 
-from . import __version__, break_check, process_check, tests_check, words_check
-from .common import Fail, load_config, repo_root
+from . import __version__, break_check, process_check, rules_check, tests_check, words_check
+from .common import Fail, load_config, repo_root, safe_text
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.exit(2, f"overbuilt: {safe_text(message)}\n")
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="overbuilt", description=__doc__)
+    ap = _SafeArgumentParser(prog="overbuilt", description=__doc__)
     ap.add_argument("--version", action="version", version=__version__)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--json", action="store_true", help="print the result as JSON")
@@ -32,11 +37,14 @@ def main(argv: list[str] | None = None) -> int:
 
     w = sub.add_parser("words", parents=[common], help="sentences on a page that a visitor did not need")
     w.add_argument("targets", nargs="+", help="URLs or HTML/text files")
+    w.add_argument("--local-only", action="store_true", help="refuse URLs, symlinks, and files outside the current directory")
     w.add_argument("--judge", metavar="COMMAND", help="also pipe the text to this command (any model CLI)")
+
+    sub.add_parser("rules", parents=[common], help="line count of agent instruction files (AGENTS.md, CLAUDE.md, ...)")
 
     a = ap.parse_args(argv)
     try:
-        cfg = load_config(repo_root() if a.cmd in ("tests", "break") else ".")
+        cfg = load_config(repo_root() if a.cmd in ("tests", "break", "rules") else ".")
         flagged = False
         if a.cmd == "tests":
             r = tests_check.run(a.base, cfg)
@@ -49,10 +57,13 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "process":
             r = process_check.run(a.pr, a.repo, cfg)
             text, flagged = process_check.render(r), bool(r["flags"])
+        elif a.cmd == "rules":
+            r = rules_check.run(cfg)
+            text, flagged = rules_check.render(r), bool(r["flags"])
         else:
             r, parts = {}, []
             for target in a.targets:
-                one = words_check.check(words_check.read(target))
+                one = words_check.check(words_check.read(target, local_only=a.local_only))
                 judged = words_check.judge(one["text"], a.judge) if a.judge else None
                 del one["text"]
                 one["judge"] = judged
@@ -60,13 +71,16 @@ def main(argv: list[str] | None = None) -> int:
                 parts.append(words_check.render(target, one, judged))
                 flagged = flagged or bool(one["flagged"])
             text = "\n".join(parts)
-        print(json.dumps(r, indent=2) if a.json else text)
+        print(json.dumps(r, indent=2).replace("##[", "\\u0023\\u0023[") if a.json else text)
         return 1 if (a.strict and flagged) else 0
     except Fail as e:
-        print(f"overbuilt: {e}", file=sys.stderr)
+        print(f"overbuilt: {safe_text(str(e))}", file=sys.stderr)
         return 2
     except UnicodeError as e:
-        print(f"overbuilt: could not read text as UTF-8: {e}", file=sys.stderr)
+        print(f"overbuilt: could not read text as UTF-8: {safe_text(str(e))}", file=sys.stderr)
+        return 2
+    except Exception as e:
+        print(f"overbuilt: unexpected error: {safe_text(str(e))}", file=sys.stderr)
         return 2
 
 

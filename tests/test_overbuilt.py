@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from overbuilt import break_check, process_check, tests_check, words_check  # noqa: E402
+from overbuilt import break_check, process_check, rules_check, tests_check, words_check  # noqa: E402
 from overbuilt.common import DEFAULTS, Fail, load_config  # noqa: E402
 
 
@@ -112,8 +112,26 @@ class Tests(unittest.TestCase):
             (d / ".overbuilt.toml").write_text(bad + "\n")
             with self.assertRaises(Fail, msg=bad):
                 load_config(d)
+        (d / "ok.html").write_text("<p>Plain.</p>\n")
+        (d / ".overbuilt.toml").write_text("test_ratio_budget = 1" + "0" * 309 + "\n")
+        with self.assertRaises(Fail):
+            load_config(d)
+        over = subprocess.run([sys.executable, "-m", "overbuilt", "words", "ok.html"], cwd=d,
+                              env={**__import__("os").environ, "PYTHONPATH": str(ROOT)},
+                              capture_output=True, text=True)
+        self.assertEqual(over.returncode, 2)
+        self.assertEqual(len(over.stderr.splitlines()), 1, over.stderr)
+        self.assertIn("test_ratio_budget", over.stderr)
+        self.assertNotIn("Traceback", over.stderr)
         (d / ".overbuilt.toml").write_text("test_ratio_budget = 0.5\n")
         self.assertEqual(load_config(d)["test_ratio_budget"], 0.5)
+        outside_cfg = Path(tempfile.mkdtemp(prefix="overbuilt-cfg-")) / "ext.toml"
+        MADE.append(outside_cfg.parent)
+        outside_cfg.write_text("test_ratio_budget = 2.0\n")
+        (d / ".overbuilt.toml").unlink()
+        (d / ".overbuilt.toml").symlink_to(outside_cfg)
+        with self.assertRaises(Fail):
+            load_config(d)
 
     def test_a_diff_line_that_looks_like_a_file_header_cannot_redirect_the_break_check(self):
         # " and " in the path makes the symlink's own diff line flippable, so the link is a real candidate.
@@ -196,6 +214,144 @@ class Tests(unittest.TestCase):
                     ["words", f.name, "--judge", " "]):
             r = run(*bad)
             self.assertEqual((r.returncode, "Traceback" in r.stderr), (2, False), bad)
+
+    def test_rules_check_flags_long_agent_files_and_ignores_symlinks(self):
+        outside = Path(tempfile.mkdtemp(prefix="overbuilt-rules-out-")) / "secret.md"
+        MADE.append(outside.parent)
+        outside.write_text("line\n" * 200)
+        d = repo({"AGENTS.md": "rule\n" * 120, "CLAUDE.md": "short\n" * 10}, {"README.md": "hi\n"})
+        (d / "GEMINI.md").symlink_to(outside)
+        (d / ".cursorrules").write_bytes(b"rule\r" * 101)
+        r = rules_check.run(DEFAULTS, d)
+        self.assertEqual([(f["file"], f["lines"]) for f in r["files"]],
+                         [("AGENTS.md", 120), ("CLAUDE.md", 10), (".cursorrules", 101)])
+        self.assertEqual(len(r["flags"]), 2)
+        self.assertTrue(any(".cursorrules" in f for f in r["flags"]))
+        with self.assertRaises(Fail):
+            rules_check.run(dict(DEFAULTS, agent_rule_files=["../escape.md"]), d)
+        with self.assertRaises(Fail):
+            rules_check.run(dict(DEFAULTS, agent_rule_files=["bad\x00name.md"]), d)
+
+    def test_tests_check_flags_mock_heavy_additions_and_lists_new_test_names(self):
+        mock_test = ("def test_saves_order():\n    a = Mock()\n    b = MagicMock()\n"
+                     "    c = patch('db.save')\n    d = patch('mail.send')\n    assert a is not None\n")
+        d = repo({"app.py": "x = 1\n"}, {"app.py": "x = 1\n" + "y = 2\n" * 20, "tests/test_app.py": mock_test})
+        r = tests_check.run("main", DEFAULTS, d)
+        self.assertTrue(any("mocks vs" in f for f in r["flags"]), r["flags"])
+        self.assertIn("new tests: tests/test_app.py:1 test_saves_order", tests_check.render(r))
+        balanced = ("def test_http_patch():\n    a = Mock()\n    b = Mock()\n    c = Mock()\n    d = Mock()\n"
+                    "    client.patch('/a'); client.patch('/b'); client.patch('/c'); client.patch('/d')\n"
+                    "    self.assertIs(a, a); self.assertEqual(1, 1); self.assertTrue(True); assert b\n")
+        d2 = repo({"app.py": "x = 1\n"}, {"app.py": "x = 1\n" + "y = 2\n" * 20, "tests/test_app.py": balanced})
+        self.assertEqual(tests_check.run("main", DEFAULTS, d2)["flags"], [])
+
+    def test_words_check_catches_draft_notes_and_enforces_local_only(self):
+        page = ("<p>Business valuation basics: reference note.</p>"
+                "<p>No primary source was opened. Could not verify.</p>"
+                "<p>Work in progress.</p><p>Replace the placeholder with your account ID.</p>")
+        r = words_check.check(page)
+        kinds = [f["kind"] for f in r["flagged"]]
+        self.assertIn("draft or note text", kinds)
+        self.assertIn("how the page was made", kinds)
+        self.assertEqual(len(r["flagged"]), 4, r["flagged"])
+        d = Path(tempfile.mkdtemp(prefix="overbuilt-words-"))
+        MADE.append(d)
+        (d / "ok.html").write_text("<p>Plain copy.</p>")
+        (d / "link.html").symlink_to(ROOT / "README.md")
+        self.assertIn("Plain copy", words_check.read("ok.html", local_only=True, root=d))
+        for bad in ("https://example.com/", "../README.md", str(d / "ok.html"), "link.html"):
+            with self.assertRaises(Fail, msg=bad):
+                words_check.read(bad, local_only=True, root=d)
+
+    def test_action_yml_is_valid_yaml_and_runs_cleanly_with_stop_commands(self):
+        import os
+        raw = (ROOT / "action.yml").read_text()
+        try:
+            import yaml  # type: ignore
+            doc = yaml.safe_load(raw)
+            script = doc["runs"]["steps"][0]["run"]
+        except ImportError:
+            _, script = raw.split("run: |\n", 1)
+            script = "\n".join(ln[8:] if ln.startswith("        ") else ln for ln in script.splitlines())
+        d = repo({"app.py": "x = 1\n", "page.html": "<p>Work in progress.</p>\n"},
+                 {"app.py": "x = 1\n" + "y = 2\n" * 5, "AGENTS.md": "rule\n" * 10})
+        summary = d / "summary.md"
+        env = {**os.environ, "ACTION_PATH": str(ROOT), "INPUT_BASE": "main", "PR_BASE": "",
+               "INPUT_STRICT": "false", "WORDS_TARGETS": "page.html\n", "GITHUB_STEP_SUMMARY": str(summary)}
+        res = subprocess.run(["bash", "-c", script], cwd=d, env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr, "")
+        self.assertIn("::stop-commands::", res.stdout)
+        self.assertIn("draft or note text", summary.read_text())
+        env["WORDS_TARGETS"] = "https://example.com/\n"
+        bad = subprocess.run(["bash", "-c", script], cwd=d, env=env, capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(bad.stderr, "", "stderr must be captured inside stop-commands, not leaked raw")
+        import re as _re
+        blocks = _re.findall(r"^::stop-commands::([0-9a-f]{32})\n(.*?)\n::\1::$", bad.stdout, _re.M | _re.S)
+        self.assertTrue(
+            any("--local-only refuses URLs: https://example.com/" in body and "::stop-commands::" not in body
+                for _, body in blocks),
+            bad.stdout,
+        )
+        (d / "secrets.py").write_text("print('PLANTED_SECRETS_EXECUTED')\ndef token_hex(n): return '0' * (2 * n)\n")
+        env_py = {**env, "WORDS_TARGETS": "page.html\n", "PYTHONPATH": "."}
+        guarded = subprocess.run(["bash", "-c", script], cwd=d, env=env_py, capture_output=True, text=True)
+        self.assertEqual(guarded.returncode, 0, guarded.stderr)
+        self.assertNotIn("PLANTED_SECRETS_EXECUTED", guarded.stdout + guarded.stderr)
+        self.assertNotIn("::stop-commands::" + "0" * 32, guarded.stdout)
+
+    def test_rendered_output_escapes_newlines_in_filenames_so_cli_cannot_emit_workflow_commands(self):
+        import io
+        import os
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+        from overbuilt import cli as cli_mod
+        from overbuilt.common import safe_text
+
+        self.assertEqual(safe_text("bad\udc80byte"), "bad\\udc80byte")
+        safe_text("bad\udc80byte").encode("utf-8")
+
+        bad_name = "tests/test_ok\n::error::injected\r##[error]x\x9b.py"
+        padded = ("def test_injected():\n    a = Mock(); b = Mock(); c = Mock(); d = Mock()\n"
+                  "    assert a is not None\n")
+        d = repo({"app.py": "x = 1\n"}, {"app.py": "x = 1\n" + "y = 2\n" * 5, bad_name: padded})
+        r = tests_check.run("main", DEFAULTS, d)
+        self.assertTrue(r["flags"], "fixture must emit a flag naming the hostile file")
+        rendered = tests_check.render(r)
+        self.assertIn("\\n::error::injected\\r##\\[error]x\\x9b.py", rendered)
+        self.assertNotIn("##[", rendered)
+        self.assertFalse(any(ln.lstrip().startswith("::") for ln in rendered.splitlines()), rendered)
+        cli = subprocess.run([sys.executable, "-m", "overbuilt", "tests", "--base", "main"],
+                             cwd=d, env={**os.environ, "PYTHONPATH": str(ROOT)},
+                             capture_output=True, text=True)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertNotIn("##[", cli.stdout)
+        self.assertFalse(any(ln.lstrip().startswith("::") for ln in cli.stdout.splitlines()), cli.stdout)
+        cli_json = subprocess.run([sys.executable, "-m", "overbuilt", "tests", "--json", "--base", "main"],
+                                  cwd=d, env={**os.environ, "PYTHONPATH": str(ROOT)},
+                                  capture_output=True, text=True)
+        self.assertEqual(cli_json.returncode, 0, cli_json.stderr)
+        self.assertNotIn("##[", cli_json.stdout)
+        self.assertEqual(json.loads(cli_json.stdout)["new_tests"][0]["file"], bad_name)
+        judged = words_check.render("a", {"words": 0, "flagged": [], "share": 0.0}, "first\n::notice::x\n##[error]y")
+        self.assertNotIn("##[", judged)
+        self.assertFalse(any(ln.lstrip().startswith("::") for ln in judged.splitlines()), judged)
+        arg_err = subprocess.run([sys.executable, "-m", "overbuilt", "tests", "--bad\n::error::arg"],
+                                 cwd=d, env={**os.environ, "PYTHONPATH": str(ROOT)},
+                                 capture_output=True, text=True)
+        self.assertEqual(arg_err.returncode, 2)
+        self.assertEqual(len(arg_err.stderr.splitlines()), 1, arg_err.stderr)
+        self.assertFalse(any(ln.lstrip().startswith("::") for ln in arg_err.stderr.splitlines()), arg_err.stderr)
+        buf = io.StringIO()
+        with patch.object(cli_mod.tests_check, "run", side_effect=RuntimeError("boom\n::error::x")), \
+             patch.object(cli_mod, "repo_root", return_value=d), \
+             redirect_stderr(buf):
+            rc = cli_mod.main(["tests"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(len(buf.getvalue().splitlines()), 1, buf.getvalue())
+        self.assertNotIn("Traceback", buf.getvalue())
+        self.assertFalse(any(ln.lstrip().startswith("::") for ln in buf.getvalue().splitlines()), buf.getvalue())
 
 
 if __name__ == "__main__":

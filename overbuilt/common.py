@@ -27,11 +27,33 @@ DEFAULTS = {
     "break_timeout": 300,
     "break_fail_codes": [1],
     "review_words_per_changed_line": 10,
+    "agent_rule_line_budget": 100,
+    "agent_rule_files": [
+        "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".github/copilot-instructions.md",
+    ],
 }
 
 
 class Fail(Exception):
     """A problem to show the user without a traceback."""
+
+
+_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+
+
+def safe_text(text: str) -> str:
+    """Escape control characters, line breaks, and legacy CI markers so untrusted text stays safe on one log line."""
+    def repl(m: re.Match[str]) -> str:
+        ch = m.group(0)
+        if ch == "\n":
+            return "\\n"
+        if ch == "\r":
+            return "\\r"
+        if ch == "\t":
+            return "\\t"
+        return f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}"
+
+    return _CTRL.sub(repl, text).replace("##[", "##\\[")
 
 
 def git(args: list[str], cwd: str | Path = ".") -> str:
@@ -55,6 +77,8 @@ def repo_root(cwd: str | Path = ".") -> Path:
 def load_config(root: str | Path = ".") -> dict:
     cfg = dict(DEFAULTS)
     f = Path(root) / ".overbuilt.toml"
+    if f.is_symlink():
+        raise Fail(".overbuilt.toml: symlinks are not allowed")
     if f.exists():
         try:
             with open(f, "rb") as fh:
@@ -70,9 +94,15 @@ def load_config(root: str | Path = ".") -> dict:
             elif isinstance(want, list):
                 ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
             elif isinstance(want, int):
-                ok = type(value) is int and value > 0
+                try:
+                    ok = type(value) is int and value > 0 and math.isfinite(float(value))
+                except OverflowError:
+                    ok = False
             else:
-                ok = type(value) in (int, float) and math.isfinite(value) and value > 0
+                try:
+                    ok = type(value) in (int, float) and math.isfinite(float(value)) and value > 0
+                except OverflowError:
+                    ok = False
             if not ok:
                 raise Fail(f".overbuilt.toml: '{key}' must be {_shape(key)}")
             cfg[key] = value

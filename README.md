@@ -4,14 +4,15 @@ Coding agents finish the task and then keep going. They add a tenth test for the
 step for a one-line change, and a paragraph on the page explaining how the page was made. Each addition
 looks responsible. Together they slow every later change and bury what matters.
 
-`overbuilt` measures four kinds of excess and prints what it found. It decides nothing for you.
+`overbuilt` measures five kinds of excess and prints what it found. It decides nothing for you.
 
 | Check | Question it answers |
 |---|---|
-| `overbuilt tests` | How much test did this change add for how much code, and which new tests repeat an old one? |
+| `overbuilt tests` | How much test did this change add for how much code, which tests are new, and which look padded or mock-heavy? |
 | `overbuilt break` | If the changed code were wrong, would any test notice? |
 | `overbuilt process` | How much review did this pull request carry for what it changed? |
 | `overbuilt words` | Which sentences on this page did a visitor not need? |
+| `overbuilt rules` | Are `AGENTS.md` / `CLAUDE.md` instruction files growing past their line budget? |
 
 Python 3.11 or later, standard library only. Works on any language's repository: it reads `git diff`.
 
@@ -72,7 +73,7 @@ words: https://example.com/: 134 visible words; 3 sentences a visitor did not ne
   ! how the page was made: Every item here was vetted for licence clarity.
 ```
 
-The rules catch five kinds: reassurance nobody asked for, disclaimers, how the page was made, the page
+The rules catch six kinds: reassurance nobody asked for, disclaimers, how the page was made, draft or note text, the page
 describing itself, and filler. They are patterns and will miss things. To add a model's read, pass any
 command that takes text on standard input:
 
@@ -80,13 +81,33 @@ command that takes text on standard input:
 overbuilt words https://example.com/ --judge "llm -m your-model"
 ```
 
+```sh
+overbuilt rules
+```
+```
+rules: AGENTS.md 72L, CLAUDE.md 134L (budget 100 lines)
+  ! CLAUDE.md is 134 lines (budget 100): trim rules already enforced by guards or move checklists to on-demand skills
+```
+
 Every command prints a report and exits 0. After the subcommand, add `--strict` to exit 1 when the rules
 flag something, or `--json` for machine-readable output. A command that could not run exits 2.
 
 ## In CI
 
+Use the bundled composite action (zero `pip install`, writes a report-only summary to `$GITHUB_STEP_SUMMARY`;
+`fetch-depth: 0` is required so the base ref is available—without it `overbuilt tests` exits 2):
+
 ```yaml
-- uses: actions/checkout@v4
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  with:
+    fetch-depth: 0
+- uses: rivendale/overbuilt@<commit-sha> # pin to a reviewed commit SHA that includes action.yml
+```
+
+Or run the CLI directly:
+
+```yaml
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     fetch-depth: 0
 - run: pip install git+https://github.com/rivendale/overbuilt
@@ -98,6 +119,16 @@ flag something, or `--json` for machine-readable output. A command that could no
 Run it report-only for a week before you make anything strict. The numbers tell you where your own
 excess is; the defaults are a starting point.
 
+## How `overbuilt` differs from existing tools
+
+| Area | Existing tools | What `overbuilt` adds |
+|---|---|---|
+| Test bloat | `MrZoyo/deslop-GPT`, smell linters | Lists up to ten newly detected test names for `keep / run-once / discard` triage alongside ratio, duplicate-name, config-only, and mock-heavy flags. |
+| Mutation / break | `Stryker`, `mutmut`, `cargo-mutants`, `cribro` | Language-agnostic, zero-dependency diff sample in a throwaway worktree—checks whether existing tests notice, without pushing you to write more. |
+| Review process | `gh-metrics`, `Danger.js`, PR size labelers | Measures review notes and word volume *per changed line* (and subsequent commits after the first note) to expose red tape on tiny changes. |
+| Visitor copy | `Vale`, `write-good`, `proselint` | Checks whether a sentence belongs on a public page at all (draft notes, QA narration, self-descriptions, stacked disclaimers). |
+| Agent rules | Manual line counts | Tracks `AGENTS.md` / `CLAUDE.md` / `.cursorrules` length alongside PR checks. |
+
 ## Settings
 
 Optional `.overbuilt.toml` at the repository root (for `words` and `process`, in the directory you run from):
@@ -108,17 +139,22 @@ break_samples = 5                    # lines `break` flips per run
 break_timeout = 300                  # seconds allowed per test run
 break_fail_codes = [1]               # exit codes that mean "a test failed"; [] accepts any from 1 to 125
 review_words_per_changed_line = 10   # before `process` flags a pull request
+agent_rule_line_budget = 100         # lines per agent instruction file before `rules` flags it
+agent_rule_files = ["AGENTS.md", "CLAUDE.md"] # root-relative files `rules` checks
 test_globs = ["tests/*", "*_test.*"] # what counts as a test file; see common.py for the defaults
 ```
 
 ## For your agents
 
 [AGENTS-SNIPPET.md](AGENTS-SNIPPET.md) is a short block to paste into `AGENTS.md`, `CLAUDE.md` or any
-agent instruction file. [PRINCIPLES.md](PRINCIPLES.md) gives the reasoning and sources behind each line.
+agent instruction file. [PLAYBOOK.md](PLAYBOOK.md) is a one-page team guide, and [PRINCIPLES.md](PRINCIPLES.md)
+gives the reasoning and sources behind each rule.
 
 ## Limits
 
-- `tests` counts lines and compares test names. It cannot tell a valuable long test from a padded one.
+- `tests` counts lines, compares test names, and counts mock and assertion calls with regex heuristics
+  (comments and string literals are included, and not every assertion style is recognized). It cannot tell
+  a valuable long test from a padded one.
 - `break` samples a few simple flips. A noticed flip means the test command passed before and after, and
   failed with that one line changed. Read what the tests said: a build error is a failure too. It does
   not show the expected values are right. The test command must pass in a fresh checkout of `HEAD`, so installed
@@ -133,7 +169,9 @@ agent instruction file. [PRINCIPLES.md](PRINCIPLES.md) gives the reasoning and s
 
 - [hsi-operator](https://github.com/rivendale/hsi-operator): keeps a person at the decision level of agent
   work, and settles what "done" means before building.
-- [resourcehub.net](https://resourcehub.net/) and [gems.wiki](https://gems.wiki/): reviewed indexes of
-  open-source tools, including the testing and review tools this one sits beside.
+- [gems.wiki](https://gems.wiki/) and [resourcehub.net](https://resourcehub.net/): primary-sourced engineering
+  lessons and reviewed open-source tools (MIT/Apache).
+- [pennviewlabs.com/opensource](https://pennviewlabs.com/opensource): practical small-team guides and open-source
+  notes from Pennview Labs.
 
 MIT licence.

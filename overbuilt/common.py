@@ -1,0 +1,168 @@
+"""Shared helpers: git, configuration, and telling test files from code."""
+from __future__ import annotations
+
+import fnmatch
+import math
+import re
+import subprocess
+import tomllib
+from pathlib import Path
+
+DEFAULTS = {
+    "test_globs": [
+        "test/*", "tests/*", "*/test/*", "*/tests/*", "*/__tests__/*", "e2e/*", "*/e2e/*",
+        "test_*.py", "*/test_*.py", "*_test.*", "*.test.*", "*.spec.*", "*_spec.*",
+    ],
+    "ignore_globs": [
+        "*.md", "*.txt", "*.rst", "*.lock", "*lock.json", "*.svg", "*.png", "*.jpg", "*.snap",
+        "docs/*", "*/docs/*", "vendor/*", "*/vendor/*", "node_modules/*", "*/node_modules/*",
+        "dist/*", "build/*", "LICENSE*", ".gitignore",
+    ],
+    "config_globs": [
+        "*.toml", "*.yml", "*.yaml", "*.ini", "*.cfg", "*.json", "Dockerfile*", "*/Dockerfile*",
+        "*.conf", "Caddyfile*", "*/Caddyfile*", "Makefile",
+    ],
+    "test_ratio_budget": 1.0,
+    "break_samples": 5,
+    "break_timeout": 300,
+    "break_fail_codes": [1],
+    "review_words_per_changed_line": 10,
+}
+
+
+class Fail(Exception):
+    """A problem to show the user without a traceback."""
+
+
+def git(args: list[str], cwd: str | Path = ".") -> str:
+    return git_bytes(args, cwd).decode("utf-8", "replace")
+
+
+def git_bytes(args: list[str], cwd: str | Path = ".") -> bytes:
+    try:
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    except OSError as e:
+        raise Fail(f"could not run git: {e}") from None
+    if r.returncode != 0:
+        raise Fail(f"git {' '.join(args[:3])} failed: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout
+
+
+def repo_root(cwd: str | Path = ".") -> Path:
+    return Path(git(["rev-parse", "--show-toplevel"], cwd).strip())
+
+
+def load_config(root: str | Path = ".") -> dict:
+    cfg = dict(DEFAULTS)
+    f = Path(root) / ".overbuilt.toml"
+    if f.exists():
+        try:
+            with open(f, "rb") as fh:
+                user = tomllib.load(fh)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            raise Fail(f".overbuilt.toml: {e}") from None
+        for key, value in user.items():
+            if key not in DEFAULTS:
+                raise Fail(f".overbuilt.toml: unknown key '{key}'")
+            want = DEFAULTS[key]
+            if key == "break_fail_codes":
+                ok = isinstance(value, list) and all(type(v) is int and 0 < v < 126 for v in value)
+            elif isinstance(want, list):
+                ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+            elif isinstance(want, int):
+                ok = type(value) is int and value > 0
+            else:
+                ok = type(value) in (int, float) and math.isfinite(value) and value > 0
+            if not ok:
+                raise Fail(f".overbuilt.toml: '{key}' must be {_shape(key)}")
+            cfg[key] = value
+    return cfg
+
+
+def _shape(key: str) -> str:
+    want = DEFAULTS[key]
+    if key == "break_fail_codes":
+        return "a list of exit codes from 1 to 125"
+    if isinstance(want, list):
+        return "a list of strings"
+    return "a whole number above zero" if isinstance(want, int) else "a number above zero"
+
+
+def _match(path: str, globs: list[str]) -> bool:
+    return any(fnmatch.fnmatch(path, g) for g in globs)
+
+
+def kind(path: str, cfg: dict) -> str:
+    """'test', 'config', 'ignored' or 'code'. Tests win over the other kinds."""
+    if _match(path, cfg["test_globs"]):
+        return "test"
+    if _match(path, cfg["ignore_globs"]):
+        return "ignored"
+    if _match(path, cfg["config_globs"]):
+        return "config"
+    return "code"
+
+
+def merge_base(base: str, cwd: str | Path = ".") -> str:
+    # --end-of-options: a base that starts with a dash is a revision, never a git flag.
+    commit = git(["rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}"], cwd).strip()
+    return git(["merge-base", commit, "HEAD"], cwd).strip()
+
+
+def changed_files(base: str, cwd: str | Path = ".") -> list[tuple[str | None, str]]:
+    """(old path or None, new path) for each file this change adds, edits or renames."""
+    raw = git_bytes(["diff", "--name-status", "-z", "-M", merge_base(base, cwd), "HEAD"], repo_root(cwd))
+    parts = raw.decode("utf-8", "surrogateescape").split("\0")
+    out, i = [], 0
+    while i < len(parts) and parts[i]:
+        status = parts[i]
+        if status[0] in "RC":
+            out.append((parts[i + 1] if status[0] == "R" else None, parts[i + 2]))
+            i += 3
+        else:
+            if status[0] != "D":
+                out.append((None, parts[i + 1]))
+            i += 2
+    return out
+
+
+HUNK = re.compile(rb"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def added_lines(base: str, cwd: str | Path = ".") -> dict[str, list[tuple[int, str]]]:
+    """For each changed file: the (line number, text) of every line this change adds.
+
+    File names come from git's NUL-separated list, never from the patch text, and
+    each hunk is read by its declared line counts: a line of content that looks
+    like a patch header is still content.
+    """
+    mb = merge_base(base, cwd)
+    root = repo_root(cwd)  # git prints paths from the root, so the per-file diff must run there too
+    files: dict[str, list[tuple[int, str]]] = {}
+    for old, new in changed_files(base, cwd):
+        paths = [p for p in (old, new) if p]
+        raw = git_bytes(["--literal-pathspecs", "-c", "diff.interHunkContext=0", "diff", "--unified=0",
+                         "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "-M", mb, "HEAD",
+                         "--", *paths], root)
+        rows: list[tuple[int, str]] = []
+        lines = raw.split(b"\n")
+        i = 0
+        while i < len(lines):
+            m = HUNK.match(lines[i])
+            i += 1
+            if not m:
+                continue
+            minus = int(m.group(1)) if m.group(1) is not None else 1
+            n = int(m.group(2))
+            plus = int(m.group(3)) if m.group(3) is not None else 1
+            while (minus or plus) and i < len(lines):
+                ln = lines[i]
+                i += 1
+                if ln.startswith(b"-") and minus:
+                    minus -= 1
+                elif ln.startswith(b"+") and plus:
+                    plus -= 1
+                    rows.append((n, ln[1:].rstrip(b"\r").decode("utf-8", "replace")))
+                    n += 1
+        files[new] = rows
+    return files

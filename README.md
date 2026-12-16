@@ -1,0 +1,139 @@
+# overbuilt
+
+Coding agents finish the task and then keep going. They add a tenth test for the same branch, a review
+step for a one-line change, and a paragraph on the page explaining how the page was made. Each addition
+looks responsible. Together they slow every later change and bury what matters.
+
+`overbuilt` measures four kinds of excess and prints what it found. It decides nothing for you.
+
+| Check | Question it answers |
+|---|---|
+| `overbuilt tests` | How much test did this change add for how much code, and which new tests repeat an old one? |
+| `overbuilt break` | If the changed code were wrong, would any test notice? |
+| `overbuilt process` | How much review did this pull request carry for what it changed? |
+| `overbuilt words` | Which sentences on this page did a visitor not need? |
+
+Python 3.11 or later, standard library only. Works on any language's repository: it reads `git diff`.
+
+## Install
+
+```sh
+pip install git+https://github.com/rivendale/overbuilt
+```
+
+Or clone it and run `python -m overbuilt` from the checkout.
+
+## Use
+
+```sh
+overbuilt tests --base main
+```
+```
+tests: 556 test lines, 123 code lines, 108 config lines added; ratio 4.52 (budget 1); 0 new test cases
+  ! 556 test lines for 123 code lines (ratio 4.5, budget 1)
+```
+
+```sh
+overbuilt break --base main -- pytest -q
+```
+```
+break: broke 2 of 31 changeable lines on purpose, one at a time; the tests failed for 1, stayed green for 1, timed out for 0, ended unclear for 0
+    noticed   shop.py:12  return total >= 100  ->  return total > 100
+              tests said: FAILED tests/test_shop.py::test_boundary - assert False
+  ! unnoticed shop.py:31  if retries < limit:  ->  if retries <= limit:
+```
+
+`break` flips one operator or constant in a sample of the lines the change added (five by default), runs
+your test command for each, and restores the line. It works on the committed `HEAD` in a temporary git
+worktree and leaves your files alone. "unnoticed" means the tests stayed green with that line broken.
+"noticed" means the test command failed; the line under it shows what the tests said, so you can tell a
+real catch from a build error. Only exit code 1 counts as "a test failed", which is what pytest, unittest,
+Jest, Vitest, `go test` and RSpec use. Any other exit is "unclear": a crash, a signal, a runner error. If
+your runner uses another code (`cargo test` uses 101), list it in `break_fail_codes`.
+
+```sh
+overbuilt process 482
+```
+```
+process: #482 changed 45 lines (code 15, test 0, config 8, other 22); 6 notes (comments and review summaries, the author's included), 2140 words, 3 commits after the first note
+  ! 2140 words of notes for 45 changed lines (48 per line, budget 10)
+  ! 3 commits after the first note: was each round finding something new?
+```
+
+Needs the [GitHub CLI](https://cli.github.com/). Inline review comments are not counted.
+
+```sh
+overbuilt words https://example.com/ ./dist/index.html
+```
+```
+words: https://example.com/: 134 visible words; 3 sentences a visitor did not need (16% of the words)
+  ! reassurance nobody asked for: Zero trackers · Zero ads · Strict CSP
+  ! disclaimer: Always verify upstream dependencies independently.
+  ! how the page was made: Every item here was vetted for licence clarity.
+```
+
+The rules catch five kinds: reassurance nobody asked for, disclaimers, how the page was made, the page
+describing itself, and filler. They are patterns and will miss things. To add a model's read, pass any
+command that takes text on standard input:
+
+```sh
+overbuilt words https://example.com/ --judge "llm -m your-model"
+```
+
+Every command prints a report and exits 0. After the subcommand, add `--strict` to exit 1 when the rules
+flag something, or `--json` for machine-readable output. A command that could not run exits 2.
+
+## In CI
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- run: pip install git+https://github.com/rivendale/overbuilt
+- run: overbuilt tests --base "origin/$BASE"
+  env:
+    BASE: ${{ github.base_ref }}
+```
+
+Run it report-only for a week before you make anything strict. The numbers tell you where your own
+excess is; the defaults are a starting point.
+
+## Settings
+
+Optional `.overbuilt.toml` at the repository root (for `words` and `process`, in the directory you run from):
+
+```toml
+test_ratio_budget = 1.0              # test lines per code line before `tests` flags a change
+break_samples = 5                    # lines `break` flips per run
+break_timeout = 300                  # seconds allowed per test run
+break_fail_codes = [1]               # exit codes that mean "a test failed"; [] accepts any from 1 to 125
+review_words_per_changed_line = 10   # before `process` flags a pull request
+test_globs = ["tests/*", "*_test.*"] # what counts as a test file; see common.py for the defaults
+```
+
+## For your agents
+
+[AGENTS-SNIPPET.md](AGENTS-SNIPPET.md) is a short block to paste into `AGENTS.md`, `CLAUDE.md` or any
+agent instruction file. [PRINCIPLES.md](PRINCIPLES.md) gives the reasoning and sources behind each line.
+
+## Limits
+
+- `tests` counts lines and compares test names. It cannot tell a valuable long test from a padded one.
+- `break` samples a few simple flips. A noticed flip means the test command passed before and after, and
+  failed with that one line changed. Read what the tests said: a build error is a failure too. It does
+  not show the expected values are right. The test command must pass in a fresh checkout of `HEAD`, so installed
+  dependencies have to be reachable from there. All flips share one checkout: a test run that leaves
+  files behind can affect the next.
+- `process` sees only the comments and review summaries on the pull request, and counts the author's too.
+- `words` is pattern rules in English. A sentence it flags may be the reason your site exists; you decide.
+  It fetches whatever address you give it, and `--judge` hands the page's text to your model: use a model
+  command without tools for pages you do not control.
+
+## Related
+
+- [hsi-operator](https://github.com/rivendale/hsi-operator): keeps a person at the decision level of agent
+  work, and settles what "done" means before building.
+- [resourcehub.net](https://resourcehub.net/) and [gems.wiki](https://gems.wiki/): reviewed indexes of
+  open-source tools, including the testing and review tools this one sits beside.
+
+MIT licence.

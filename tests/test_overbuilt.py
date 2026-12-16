@@ -1,0 +1,202 @@
+"""One test per behaviour a user relies on. Each builds a tiny real git repository."""
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from overbuilt import break_check, process_check, tests_check, words_check  # noqa: E402
+from overbuilt.common import DEFAULTS, Fail, load_config  # noqa: E402
+
+
+MADE: list[Path] = []
+
+
+def tearDownModule():
+    for d in MADE:
+        shutil.rmtree(d, ignore_errors=True) if d.is_dir() else d.unlink(missing_ok=True)
+
+
+def repo(files: dict, change: dict) -> Path:
+    d = Path(tempfile.mkdtemp(prefix="overbuilt-test-"))
+    MADE.append(d)
+
+    def git(*a):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], cwd=d, check=True,
+                       capture_output=True)
+
+    def write(fs):
+        for name, text in fs.items():
+            (d / name).parent.mkdir(parents=True, exist_ok=True)
+            (d / name).write_text(text)
+
+    git("init", "-q", "-b", "main")
+    write(files)
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    git("checkout", "-q", "-b", "change")
+    write(change)
+    git("add", "-A")
+    git("commit", "-q", "-m", "change")
+    return d
+
+
+SHOP = "def free_shipping(total):\n    return total >= 100\n"
+GOOD_TEST = ("import unittest\nfrom shop import free_shipping\n\n\nclass T(unittest.TestCase):\n"
+             "    def test_boundary(self):\n        self.assertTrue(free_shipping(100))\n"
+             "        self.assertFalse(free_shipping(99))\n\n\nunittest.main()\n")
+WEAK_TEST = GOOD_TEST.replace("free_shipping(100)", "free_shipping(500)").replace("free_shipping(99)", "free_shipping(1)")
+
+
+class Tests(unittest.TestCase):
+    def test_a_change_with_more_test_than_code_is_flagged_and_a_balanced_one_is_not(self):
+        padded = "\n".join(f"def test_case_{i}():\n    assert True\n" for i in range(12))
+        heavy = repo({"shop.py": "x = 1\n"}, {"shop.py": SHOP, "tests/test_shop.py": padded})
+        r = tests_check.run("main", DEFAULTS, heavy)
+        self.assertGreater(r["ratio"], 1.0)
+        self.assertTrue(any("budget" in f for f in r["flags"]), r["flags"])
+        self.assertEqual(tests_check.run("main", DEFAULTS, heavy / "tests")["lines"], r["lines"],
+                         "the answer must not depend on which directory you stand in")
+        light = repo({"shop.py": "x = 1\n"}, {"shop.py": SHOP + SHOP.replace("free", "paid") * 3,
+                                               "tests/test_shop.py": "def test_boundary():\n    assert True\n"})
+        self.assertEqual(tests_check.run("main", DEFAULTS, light)["flags"], [])
+
+    def test_a_new_test_that_repeats_an_existing_one_is_named(self):
+        d = repo({"shop.py": SHOP, "tests/test_shop.py": "def test_free_shipping_at_boundary():\n    assert True\n"},
+                 {"shop.py": SHOP + "y = 2\n" * 9,
+                  "tests/test_shop.py": "def test_free_shipping_at_boundary():\n    assert True\n\n\n"
+                                        "def test_free_shipping_boundary():\n    assert True\n"})
+        flags = tests_check.run("main", DEFAULTS, d)["flags"]
+        self.assertEqual(len(flags), 1, flags)
+        self.assertIn("'test_free_shipping_boundary' reads like the existing test 'test_free_shipping_at_boundary'", flags[0])
+
+    def test_break_check_tells_a_suite_that_notices_from_one_that_does_not(self):
+        cmd = [sys.executable, "-c", "import runpy, sys; sys.path.insert(0, '.'); "
+               "runpy.run_path('tests/test_shop.py', run_name='__main__')"]
+        for test_file, outcome in ((GOOD_TEST, "noticed"), (WEAK_TEST, "unnoticed")):
+            d = repo({"shop.py": "x = 1\n"}, {"shop.py": SHOP, "tests/test_shop.py": test_file})
+            r = break_check.run("main", cmd, DEFAULTS, d)
+            self.assertEqual([x["outcome"] for x in r["results"]], [outcome], r)
+            self.assertEqual((d / "shop.py").read_text(), SHOP, "the working tree must be left alone")
+            trees = subprocess.run(["git", "worktree", "list"], cwd=d, capture_output=True, text=True).stdout
+            self.assertEqual(len(trees.splitlines()), 1, "no worktree may be left behind")
+
+    def test_break_check_reports_a_timeout_and_a_missing_command_as_what_they_are(self):
+        d = repo({"shop.py": "x = 1\n"}, {"shop.py": SHOP, "slow.py": "import os, time\n"
+                 "time.sleep(0 if '>= 100' in open('shop.py').read() else 30)\n"})
+        r = break_check.run("main", [sys.executable, "slow.py"], dict(DEFAULTS, break_timeout=2, break_samples=1), d)
+        self.assertEqual((r["noticed"], r["unnoticed"], r["timeout"]), (0, 0, 1), r)
+        with self.assertRaises(Fail):
+            break_check.run("main", ["no-such-test-runner-xyz"], DEFAULTS, d)
+        # A crash is not a failed test: exit 3 when only exit 1 means "a test failed".
+        crash = [sys.executable, "-c", "import sys; sys.exit(0 if '>= 100' in open('shop.py').read() else 3)"]
+        r = break_check.run("main", crash, dict(DEFAULTS, break_samples=1), d)
+        self.assertEqual((r["noticed"], r["unclear"]), (0, 1), r)
+        # A suite that fails for its own reasons after the first run proves nothing about the line.
+        (d / "flaky.py").write_text("import os, sys\nn = os.path.exists('.ran')\nopen('.ran', 'w').close()\nsys.exit(1 if n else 0)\n")
+        subprocess.run(["git", "add", "flaky.py"], cwd=d, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "flaky"],
+                       cwd=d, check=True)
+        r = break_check.run("main", [sys.executable, "flaky.py"], dict(DEFAULTS, break_samples=1), d)
+        self.assertEqual((r["noticed"], r["unclear"]), (0, 1), r)
+
+    def test_settings_that_would_switch_a_check_off_are_refused(self):
+        d = Path(tempfile.mkdtemp(prefix="overbuilt-test-"))
+        MADE.append(d)
+        for bad in ("break_samples = 0", "test_ratio_budget = nan", "break_timeout = 1.5", "no_such_key = 1"):
+            (d / ".overbuilt.toml").write_text(bad + "\n")
+            with self.assertRaises(Fail, msg=bad):
+                load_config(d)
+        (d / ".overbuilt.toml").write_text("test_ratio_budget = 0.5\n")
+        self.assertEqual(load_config(d)["test_ratio_budget"], 0.5)
+
+    def test_a_diff_line_that_looks_like_a_file_header_cannot_redirect_the_break_check(self):
+        # " and " in the path makes the symlink's own diff line flippable, so the link is a real candidate.
+        outside = Path(tempfile.mkdtemp(prefix="overbuilt-test and ")) / "outside.py"
+        MADE.append(outside.parent)
+        outside.write_text("keep = 1 == 1\n")
+        body = f"a = 1\n++ b/{outside}\nkeep = 1 == 1\n"
+        d = repo({"my file.py": "a = 1\n"}, {"my file.py": body, "link.py": ""})
+        (d / "link.py").unlink()
+        (d / "link.py").symlink_to(outside)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "link"],
+                       cwd=d, check=True)
+        from overbuilt.common import added_lines
+        self.assertEqual(added_lines("main", d)["my file.py"],
+                         [(2, f"++ b/{outside}"), (3, "keep = 1 == 1")])
+        r = break_check.run("main", [sys.executable, "-c", "pass"], DEFAULTS, d)
+        self.assertEqual({x["file"] for x in r["results"]}, {"my file.py"}, r)
+        self.assertEqual(outside.read_text(), "keep = 1 == 1\n", "a file outside the repository was written")
+        self.assertTrue(any(p == "link.py" for p, rows in added_lines("main", d).items()
+                            if any(break_check.flip(t, p) for _, t in rows)), "the link must be a candidate")
+
+    def test_a_test_run_that_swaps_the_copy_for_the_real_checkout_cannot_overwrite_your_work(self):
+        code = "ok = 1 == 1\n"
+        d = repo({"a.txt": "x\n"}, {"shop.py": code})
+        swap = ("import os\nhere = os.getcwd()\nif '!=' in open('shop.py').read() and not os.path.islink(here):\n"
+                f"    os.rename(here, here + '.moved'); os.symlink({str(d)!r}, here)\n")
+        (d / "t.py").write_text(swap)
+        subprocess.run(["git", "add", "t.py"], cwd=d, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "t"],
+                       cwd=d, check=True)
+        (d / "shop.py").write_text("ok = 1 == 1  # uncommitted work\n")
+        with self.assertRaises(Fail):
+            break_check.run("main", [sys.executable, "t.py"], dict(DEFAULTS, break_samples=1), d)
+        self.assertIn("uncommitted work", (d / "shop.py").read_text())
+
+    def test_a_script_is_still_runnable_after_its_line_was_broken_and_restored(self):
+        script = "#!/usr/bin/env python3\nimport sys\nsys.exit(0 if 1 == 1 else 1)\n"
+        d = repo({"a.txt": "x\n"}, {"run.py": script})
+        (d / "run.py").chmod(0o755)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "x"],
+                       cwd=d, check=True)
+        r = break_check.run("main", ["./run.py"], DEFAULTS, d)
+        self.assertEqual([x["outcome"] for x in r["results"]], ["noticed"], r)
+
+    def test_break_check_does_not_treat_a_redirect_as_a_comparison(self):
+        self.assertIsNone(break_check.flip("echo hi > out.txt", "deploy.sh"))
+        self.assertIsNone(break_check.flip("echo hi 2>/dev/null", "notes.py"))
+        self.assertEqual(break_check.flip("if a > b:", "shop.py"), "if a >= b:")
+
+    def test_process_check_flags_review_longer_than_the_change(self):
+        note = {"body": "word " * 400, "createdAt": "2026-01-02T00:00:00Z"}
+        pr = {"number": 1, "title": "t", "additions": 10, "deletions": 2,
+              "files": [{"path": "README.md", "additions": 10, "deletions": 2}],
+              "comments": [note, note], "reviews": [], "commits": [{"committedDate": "2026-01-01T00:00:00Z"}]}
+        flags = process_check.measure(pr)["flags"]
+        self.assertTrue(any("800 words of notes for 12 changed lines" in f for f in flags), flags)
+        self.assertTrue(any("no code or config changed" in f for f in flags), flags)
+        pr["comments"] = [{"body": "looks right", "createdAt": "2026-01-02T00:00:00Z"}]
+        self.assertEqual(process_check.measure(pr)["flags"], [], "a short note on the same change is fine")
+
+    def test_words_check_finds_what_a_visitor_did_not_need_and_leaves_plain_copy_alone(self):
+        page = ("<html><head><title>x</title><style>p{}</style></head><body><h1>Maps of the coast</h1>"
+                "<p>Forty hand-drawn charts from Maine to Georgia.</p><p>Zero trackers. Always verify the data "
+                "independently.</p><script>var a = 'Welcome to nothing';</script></body></html>")
+        r = words_check.check(page)
+        kinds = [f["kind"] for f in r["flagged"]]
+        self.assertEqual(sorted(kinds), ["disclaimer", "reassurance nobody asked for"], r["flagged"])
+        self.assertEqual(r["words"], 18, "script and style text is not what a visitor reads")
+
+    def test_the_command_line_reports_and_only_fails_when_asked_to(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False) as f:
+            f.write("<p>Welcome to our site. This page is a list of maps.</p>")
+        MADE.append(Path(f.name))
+        run = lambda *a: subprocess.run([sys.executable, "-m", "overbuilt", *a], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(run("words", f.name).returncode, 0)
+        strict = run("words", "--strict", "--json", f.name)
+        self.assertEqual(strict.returncode, 1)
+        self.assertEqual(len(json.loads(strict.stdout)[f.name]["flagged"]), 2)
+        for bad in (["words", "/no/such/file.html"], ["words", "http://bad host/"], ["words", "https://[::1"], ["words", f.name, "--judge", "'"],
+                    ["words", f.name, "--judge", " "]):
+            r = run(*bad)
+            self.assertEqual((r.returncode, "Traceback" in r.stderr), (2, False), bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,4 +1,4 @@
-name: overbuilt
+name: ai-check-overbuilt
 description: Report-only hygiene checks for AI-assisted repositories (tests, rules, and optional local visitor-copy scan).
 branding:
   icon: scissors

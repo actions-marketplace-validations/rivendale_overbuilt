@@ -1,5 +1,6 @@
 """One test per behaviour a user relies on. Each builds a tiny real git repository."""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from overbuilt import break_check, process_check, rules_check, tests_check, words_check  # noqa: E402
+from overbuilt import break_check, old_check, process_check, rules_check, tests_check, words_check  # noqa: E402
 from overbuilt.common import DEFAULTS, Fail, load_config  # noqa: E402
 
 
@@ -44,6 +45,11 @@ def repo(files: dict, change: dict) -> Path:
     git("add", "-A")
     git("commit", "-q", "-m", "change")
     return d
+
+
+def commit(d: Path, message: str) -> None:
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", message],
+                   cwd=d, check=True, capture_output=True)
 
 
 SHOP = "def free_shipping(total):\n    return total >= 100\n"
@@ -104,6 +110,139 @@ class Tests(unittest.TestCase):
                        cwd=d, check=True)
         r = break_check.run("main", [sys.executable, "flaky.py"], dict(DEFAULTS, break_samples=1), d)
         self.assertEqual((r["noticed"], r["unclear"]), (0, 1), r)
+
+    def test_old_check_tells_tests_that_need_the_change_from_tests_that_pass_without_it(self):
+        was = SHOP.replace("100", "50")
+        one = [sys.executable, "-c", "import runpy, sys; sys.path.insert(0, '.'); "
+               "runpy.run_path('tests/test_shop.py', run_name='__main__')"]
+        for test_file, outcome in ((GOOD_TEST, "noticed"), (WEAK_TEST, "unnoticed")):
+            d = repo({"shop.py": was}, {"shop.py": SHOP, "tests/test_shop.py": test_file})
+            r = old_check.run("main", one, DEFAULTS, d)
+            self.assertEqual((r["outcome"], r["test_files"]), (outcome, ["tests/test_shop.py"]), r)
+            self.assertEqual(old_check.flagged(r), outcome == "unnoticed")
+            self.assertEqual((d / "shop.py").read_text(), SHOP, "the working tree must be left alone")
+            trees = subprocess.run(["git", "worktree", "list"], cwd=d, capture_output=True, text=True).stdout
+            self.assertEqual(len(trees.splitlines()), 1, "no worktree may be left behind")
+        # d now holds the weak test: the command line reports it, and fails only when asked to.
+        cli = lambda *a: subprocess.run([sys.executable, "-P", "-m", "overbuilt", "old", *a, "--", *one], cwd=d,
+                                        capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=str(ROOT)))
+        self.assertEqual((cli().returncode, cli("--strict").returncode), (0, 1))
+        self.assertIn("pass on the old code too", cli().stdout)
+        # Nothing to compare: said, not flagged.
+        for change in ({"shop.py": SHOP}, {"tests/test_shop.py": GOOD_TEST}):
+            r = old_check.run("main", one, DEFAULTS, repo({"shop.py": was}, change))
+            self.assertEqual((r["outcome"], old_check.flagged(r)), ("skipped", False), r)
+            self.assertIn("old: skipped: this change touches no ", old_check.render(r))
+        # Deleting code is a code change: a test added beside a deletion is still measured.
+        d = repo({"shop.py": SHOP, "gone.py": "y = 1\n"}, {"tests/test_shop.py": WEAK_TEST})
+        subprocess.run(["git", "rm", "-q", "gone.py"], cwd=d, check=True)
+        commit(d, "delete")
+        self.assertEqual(old_check.run("main", one, DEFAULTS, d)["outcome"], "unnoticed")
+
+    def test_old_check_hands_only_the_changed_test_files_to_the_command_and_refuses_links_out(self):
+        was = SHOP.replace("100", "50")
+        # Runs each file it is given; given none, or the always-failing unchanged file, it cannot pass.
+        each = [sys.executable, "-c", "import runpy, sys; sys.path.insert(0, '.'); ps = sys.argv[1:]; "
+                "sys.argv = sys.argv[:1]; assert ps == ['./tests/test_shop.py'], ps; "
+                "runpy.run_path(ps[0], run_name='__main__')"]
+        d = repo({"shop.py": was, "tests/test_other.py": "raise SystemExit(1)\n"},
+                 {"shop.py": SHOP, "tests/test_shop.py": GOOD_TEST})
+        with self.assertRaises(Fail):
+            old_check.run("main", each, DEFAULTS, d)
+        r = old_check.run("main", each + ["{tests}"], DEFAULTS, d)
+        self.assertEqual((r["outcome"], r["test_files"], r["not_copied"]), ("noticed", ["tests/test_shop.py"], []), r)
+        # A tracked link that leads out of the repository, the same before and after: nothing is run.
+        d = repo({"shop.py": was}, {"shop.py": SHOP, "tests/test_shop.py": GOOD_TEST})
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=d, check=True)
+        os.symlink("/etc/hostname", d / "host")
+        subprocess.run(["git", "add", "host"], cwd=d, check=True)
+        commit(d, "link")
+        subprocess.run(["git", "checkout", "-q", "change"], cwd=d, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "-q", "main"],
+                       cwd=d, check=True, capture_output=True)
+        r = old_check.run("main", each + ["{tests}"], DEFAULTS, d)
+        self.assertEqual(old_check.render(r),
+                         "old: skipped: the change tracks a link that leads out of the repository (host); not run")
+        # A test file whose name starts with a dash or an @ reaches the command as a file, not as an option.
+        d = repo({"shop.py": was}, {"shop.py": SHOP, "--version.test.py": "pass\n", "@args.test.py": "pass\n"})
+        seen = d.parent / (d.name + "-args")
+        MADE.append(seen)
+        note = [sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(' '.join(sys.argv[2:]) + '\\n')",
+                str(seen), "{tests}"]
+        old_check.run("main", note, DEFAULTS, d)
+        self.assertEqual(seen.read_text(), "./--version.test.py ./@args.test.py\n" * 2)
+
+    def test_old_check_never_writes_or_runs_through_a_link_in_the_old_code(self):
+        was = SHOP.replace("100", "50")
+        outside = Path(tempfile.mkdtemp(prefix="overbuilt-outside-"))
+        MADE.append(outside)
+        mark = [sys.executable, "-c", "open('ran-here', 'w').close(); open('output/result', 'w').close()"]
+
+        def history(link_target):
+            """Old code: tests/, sub/ and output/ are links. The change makes them real folders and adds tests."""
+            d = repo({"shop.py": was}, {"shop.py": SHOP})
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=d, check=True)
+            (d / "real").mkdir()
+            (d / "real" / "keep.py").write_text("y = 1\n")
+            for name in ("tests", "sub", "output"):
+                os.symlink(link_target, d / name)
+            subprocess.run(["git", "add", "tests", "sub", "output", "real"], cwd=d, check=True)
+            commit(d, "links")
+            subprocess.run(["git", "checkout", "-q", "-b", "folders"], cwd=d, check=True)
+            for name in ("tests", "sub", "output"):
+                (d / name).unlink()
+                (d / name / "output").mkdir(parents=True)
+                (d / name / "output" / "keep.py").write_text("y = 1\n")
+            (d / "tests" / "test_shop.py").write_text("pass\n")
+            (d / "test_top.py").write_text("pass\n")
+            (d / "shop.py").write_text(SHOP)
+            subprocess.run(["git", "add", "tests", "sub", "output", "test_top.py", "shop.py"], cwd=d, check=True)
+            commit(d, "real folders")
+            return d
+
+        # Wherever the links led, out of the repository or to a folder inside it: nothing is run or written.
+        for target, kept in ((outside, outside), ("real", None), ("..", None)):
+            d = history(target)
+            for where in (d, d / "sub"):
+                r = old_check.run("main", mark, DEFAULTS, where)
+                self.assertEqual((r["outcome"], r["why"], old_check.flagged(r)),
+                                 ("skipped", "the change and the old code do not track the same links (output); not run", False))
+            self.assertEqual(sorted(p.name for p in (kept or d / "real").iterdir()), [] if kept else ["keep.py"])
+
+    def test_old_check_in_a_commit_hook_leaves_the_commit_being_made_alone(self):
+        d = repo({"shop.py": SHOP.replace("100", "50")}, {"shop.py": SHOP, "tests/test_shop.py": GOOD_TEST})
+        hook = d / ".git" / "hooks" / "pre-commit"
+        hook.write_text(f"#!/bin/sh\nPYTHONPATH='{ROOT}' exec '{sys.executable}' -P -m overbuilt old --base main -- "
+                        f"'{sys.executable}' -c \"import runpy, sys; sys.path.insert(0, '.'); "
+                        "runpy.run_path('tests/test_shop.py', run_name='__main__')\"\n")
+        hook.chmod(0o755)
+        # The repository's own checkout hook must not run for the temporary worktrees, in old or in break.
+        ran = d / "checkout-hook-ran"
+        (d / ".git" / "hooks" / "post-checkout").write_text(f"#!/bin/sh\necho ran >> '{ran}'\n")
+        (d / ".git" / "hooks" / "post-checkout").chmod(0o755)
+        one = [sys.executable, "-c", "import runpy, sys; sys.path.insert(0, '.'); "
+               "runpy.run_path('tests/test_shop.py', run_name='__main__')"]
+        self.assertEqual(old_check.run("main", one, DEFAULTS, d)["outcome"], "noticed")
+        self.assertEqual(break_check.run("main", one, DEFAULTS, d)["noticed"], 1)
+        self.assertFalse(ran.exists(), "a post-checkout hook ran for a temporary worktree")
+        (d / "shop.py").write_text(SHOP + "# edited\n")
+        r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "edit"],
+                           cwd=d, capture_output=True, text=True)
+        self.assertIn("noticed   the tests fail on the old code", r.stdout + r.stderr)
+        shown = subprocess.run(["git", "show", "HEAD:shop.py"], cwd=d, capture_output=True, text=True).stdout
+        self.assertEqual(shown, SHOP + "# edited\n", "the commit must hold what was committed, not the old code")
+
+    def test_old_check_gives_both_runs_the_same_files_as_a_checkout_writes_them(self):
+        was = SHOP.replace("100", "50")
+        d = repo({"shop.py": was, ".gitattributes": "*.test.txt text eol=crlf\n", "test_dir.py/keep": "1\n"},
+                 {"shop.py": SHOP, "a.test.txt": "line\n"})
+        subprocess.run(["git", "rm", "-rq", "test_dir.py"], cwd=d, check=True)
+        (d / "test_dir.py").write_text("pass\n")
+        subprocess.run(["git", "add", "test_dir.py"], cwd=d, check=True)
+        commit(d, "a test file where a folder was")
+        crlf = [sys.executable, "-c", "import sys; sys.exit(0 if b'\\r\\n' in open('a.test.txt', 'rb').read() else 1)"]
+        r = old_check.run("main", crlf, DEFAULTS, d)
+        self.assertEqual((r["outcome"], r["test_files"], r["not_copied"]), ("unnoticed", ["a.test.txt"], ["test_dir.py"]), r)
 
     def test_settings_that_would_switch_a_check_off_are_refused(self):
         d = Path(tempfile.mkdtemp(prefix="overbuilt-test-"))

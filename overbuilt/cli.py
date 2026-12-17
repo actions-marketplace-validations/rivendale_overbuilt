@@ -73,13 +73,13 @@ def main(argv: list[str] | None = None) -> int:
             r, parts = {}, []
             for target in a.targets:
                 one = words_check.check(words_check.read(target, local_only=a.local_only),
-                                        never_flag=cfg["words_never_flag"])
-                judged = words_check.judge(one["text"], a.judge) if a.judge else None
+                                        never_flag=cfg["words_never_flag"], min_words=cfg["words_min_words"])
+                judged = words_check.judge(one["text"], a.judge) if (a.judge and not one.get("needs_browser")) else None
                 del one["text"]
                 one["judge"] = judged
                 r[target] = one
                 parts.append(words_check.render(target, one, judged))
-                flagged = flagged or bool(one["flagged"])
+                flagged = flagged or bool(one["flagged"]) or bool(one.get("needs_browser"))
             text = "\n".join(parts)
         print(json.dumps(r, indent=2).replace("##[", "\\u0023\\u0023[") if a.json else text)
         return 1 if (a.strict and flagged) else 0

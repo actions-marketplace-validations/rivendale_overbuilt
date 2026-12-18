@@ -38,6 +38,7 @@ DEFAULTS = {
     "package_dir": "",
     "link_into_trees": [],
     "audit_allow_paths": [],
+    "gate_commands": [],
     "process_carrier_branches": ["merge-train/*", "gh-readonly-queue/*"],
 }
 
@@ -173,6 +174,11 @@ def load_config(root: str | Path = ".") -> dict:
                     and sum(ch.isalnum() for ch in v) >= 3
                     for v in value
                 )
+            elif key == "gate_commands":
+                ok = isinstance(value, list) and all(
+                    isinstance(v, str) and bool(v.strip()) and not _CTRL.search(v)
+                    for v in value
+                )
             elif key == "process_carrier_branches":
                 ok = isinstance(value, list) and all(
                     isinstance(v, str) and bool(v.strip()) and v == v.strip() and not _CTRL.search(v)
@@ -195,6 +201,8 @@ def load_config(root: str | Path = ".") -> dict:
             cfg[key] = value
             if key == "test_globs":
                 cfg["_explicit_test_globs"] = True
+            elif key == "gate_commands":
+                cfg["_explicit_gate_commands"] = True
     return cfg
 
 
@@ -210,6 +218,8 @@ def _shape(key: str) -> str:
         return "a list of repo-relative folder paths"
     if key == "audit_allow_paths":
         return "a list of repo-relative path globs with at least 3 letters or digits and no '..' or '.git'"
+    if key == "gate_commands":
+        return "a list of non-empty gate command strings without control characters"
     if key == "process_carrier_branches":
         return "a list of non-empty branch glob patterns without control characters"
     if isinstance(want, list):

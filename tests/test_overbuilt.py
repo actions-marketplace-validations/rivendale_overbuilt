@@ -681,6 +681,48 @@ class Tests(unittest.TestCase):
         deep = words_check.check("<template>" * 4000 + "</p>" * 4000)
         self.assertEqual(deep["words"], 0)
         self.assertTrue(deep["needs_browser"])
+        # Non-pre end tags or table start tags inside <pre> refuse loudly (needs_browser=True) instead of guessing
+        for bad_pre in (
+            "<div><pre>x</div><p>No\ntracking.</p>",
+            "<pre><td></pre>No\ntracking.",
+            "<table><tr><td><pre>x</tfoot>Text\nAt a glance: hours",
+            "<body><pre>x</body>Text\nAt a glance: hours",
+            "<pre><colgroup>",
+        ):
+            self.assertTrue(words_check.check(bad_pre)["needs_browser"], bad_pre)
+        for ok_pre, want_pre in (
+            ("<pre><code>a\nb</code></pre>", ["a", "b"]),
+            ("<pre><span>a</span>\nb</pre>", ["a", "b"]),
+            ("<pre><button>Copy</button><code>x</code></pre>", ["Copy", "x"]),
+        ):
+            r_pre = words_check.check(ok_pre)
+            self.assertFalse(r_pre["needs_browser"], ok_pre)
+            self.assertEqual(words_check.sentences(r_pre["text"]), want_pre, ok_pre)
+        # Unfinished end tags at EOF are incomplete and not prose (including plain-text fallback path)
+        for bad_end in ('<script src=app.js></script></p title="' + "abc " * 25 + '"', '</p title="No tracking.'):
+            r_end = words_check.check(bad_end)
+            self.assertTrue(r_end["needs_browser"] and r_end["incomplete"] and r_end["words"] == 0, bad_end)
+        self.assertEqual(len(words_check.check("<p>Intro</p><noscript><textarea></noscript></!No tracking.")["flagged"]), 1)
+        # Timing-independent O(1) lookup proof for skip_stack
+        class _CountedList(list):
+            ops = 0
+            def __getitem__(self, k):
+                res = super().__getitem__(k)
+                self.ops += len(res) if isinstance(k, slice) else 1
+                return res
+            def __contains__(self, x): self.ops += len(self); return super().__contains__(x)
+            def __iter__(self):
+                for x in super().__iter__(): self.ops += 1; yield x
+            def __reversed__(self):
+                for x in super().__reversed__(): self.ops += 1; yield x
+            def index(self, *a): self.ops += len(self); return super().index(*a)
+            def count(self, x): self.ops += len(self); return super().count(x)
+        p_lin = words_check._VisibleTextParser()
+        p_lin.skip_stack = _CountedList()
+        p_lin.feed("<template>" * 200 + "</p>" * 200 + "</template>" * 200)
+        p_lin.close()
+        self.assertEqual(len(p_lin.skip_stack), 0)
+        self.assertLess(p_lin.skip_stack.ops, 1000, f"expected linear ops, got {p_lin.skip_stack.ops}")
 
     def test_old_and_break_support_monorepo_package_dir_and_untracked_links(self):
         # Monorepo sub-package: runner & deps live in untracked apps/api/node_modules; sibling test ignored

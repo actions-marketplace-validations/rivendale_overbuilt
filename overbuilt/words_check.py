@@ -95,9 +95,16 @@ _BLOCK_TAGS = frozenset({
     "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "pre",
     "br", "tr", "section", "article", "header", "footer", "nav", "button", "td", "th",
 })
+_TABLE_TAGS = frozenset({"table", "tr", "td", "th", "tbody", "thead", "tfoot", "caption", "col", "colgroup"})
+_PRE_PHRASING_END_TAGS = frozenset({
+    "a", "abbr", "b", "bdi", "bdo", "br", "button", "cite", "code", "data", "del", "dfn", "em", "i",
+    "img", "input", "ins", "kbd", "label", "mark", "output", "q", "s", "samp", "select", "small",
+    "span", "strong", "sub", "sup", "time", "u", "var", "wbr",
+})
 _SHELL_TAGS = frozenset({"html", "body", "div", "script"})
 _SCRIPT_IN_DATA = re.compile(r"<script(?=[\t\n\r\f />])", re.I | re.ASCII)
-_UNFINISHED_TAG_OR_CDATA = re.compile(r"^<(?:[A-Za-z]|!\[CDATA\[)", re.I | re.ASCII)
+_UNFINISHED_END_TAG = re.compile(r"^</[A-Za-z]", re.ASCII)
+_UNFINISHED_TAG_OR_CDATA = re.compile(r"^<(?:/?[A-Za-z]|!\[CDATA\[)", re.I | re.ASCII)
 _LONG_CHARREF = re.compile(r"&#(?:([xX])([0-9a-fA-F]{8,})|([0-9]{8,}))(;?)")
 
 
@@ -195,7 +202,7 @@ class _VisibleTextParser(HTMLParser):
             self._push_skip(tag)
             return
         if not self.skip_stack:
-            if tag == "plaintext":
+            if tag == "plaintext" or (self._pre_depth > 0 and tag in _TABLE_TAGS):
                 self.refused = True
             if tag == "pre":
                 self._pre_depth += 1
@@ -223,7 +230,7 @@ class _VisibleTextParser(HTMLParser):
             self._close_implicit_head()
         self._note_tags(tag)
         if not self.skip_stack:
-            if tag == "plaintext":
+            if tag == "plaintext" or (self._pre_depth > 0 and tag in _TABLE_TAGS):
                 self.refused = True
             self.parts.append((False, " ")) if tag in _SKIP_TAGS else self._emit_tag(tag)
 
@@ -244,8 +251,11 @@ class _VisibleTextParser(HTMLParser):
                 if not self.skip_stack:
                     self.parts.append((False, " "))
             return
-        if tag == "pre" and self._pre_depth > 0:
-            self._pre_depth -= 1
+        if self._pre_depth > 0:
+            if tag == "pre":
+                self._pre_depth -= 1
+            elif tag not in _PRE_PHRASING_END_TAGS:
+                self.refused = True
         self._emit_tag(tag)
 
     def handle_data(self, data: str) -> None:
@@ -315,7 +325,8 @@ def _extract(source: str) -> tuple[str, bool, bool, bool]:
     except ValueError:
         parse_failed = True
     unfinished_markup = len(tail) > 1 and tail != "</" and tail.startswith("<") and not tail.startswith("<!--")
-    if not parse_failed and (not parser.saw_markup or (not had_markup_before_close and unfinished_markup)):
+    unfinished_end = unfinished_markup and bool(_UNFINISHED_END_TAG.match(tail))
+    if not parse_failed and not unfinished_end and (not parser.saw_markup or (not had_markup_before_close and unfinished_markup)):
         try:
             plain = html.unescape(safe)
         except ValueError:
@@ -326,7 +337,8 @@ def _extract(source: str) -> tuple[str, bool, bool, bool]:
     if unfinished_markup:
         if _UNFINISHED_TAG_OR_CDATA.match(tail):
             incomplete = True
-        if not parser.skip_stack and parser.cdata_elem is None and tail[:9].upper() != "<![CDATA[":
+        if (not parser.skip_stack and parser.cdata_elem is None
+                and tail[:9].upper() != "<![CDATA[" and not unfinished_end):
             try:
                 parser.parts.append((False, html.unescape(tail)))
             except ValueError:

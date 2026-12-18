@@ -682,6 +682,173 @@ class Tests(unittest.TestCase):
         self.assertEqual(deep["words"], 0)
         self.assertTrue(deep["needs_browser"])
 
+    def test_old_and_break_support_monorepo_package_dir_and_untracked_links(self):
+        # Monorepo sub-package: runner & deps live in untracked apps/api/node_modules; sibling test ignored
+        base_files = {
+            "apps/api/calc.py": "def price(n):\n    return n\n",
+            "apps/api/tests/test_calc.py": "from calc import price\nimport dep\nassert price(2) == 2 and dep.OK\n",
+            "apps/web/tests/test_web.py": "assert True\n",
+        }
+        head_files = {
+            "apps/api/calc.py": "def price(n):\n    return n + 1 if n >= 10 else n\n",
+            "apps/api/tests/test_calc.py": "from calc import price\nimport dep\nassert price(10) == 11 and dep.OK\n",
+            "apps/web/other.py": "def flag(x):\n    return x == 1\n",
+            "apps/web/tests/test_web.py": "assert 1 == 1\n",
+            "apps/newpkg/mod.py": "def f(x):\n    return x == 1\n",
+            "apps/newpkg/tests/test_mod.py": "assert True\n",
+        }
+        d = repo(base_files, head_files)
+        nm = d / "apps/api/node_modules"
+        nm.mkdir()
+        (nm / "dep.py").write_text("OK = True\n")
+        runner = [sys.executable, "-c",
+                  "import pathlib, runpy, sys; sys.path[:0] = ['.', 'node_modules']; "
+                  "assert pathlib.Path.cwd().name == 'api'; "
+                  "assert sys.argv[1:] == ['./tests/test_calc.py'], sys.argv; "
+                  "runpy.run_path(sys.argv[1])", "{tests}"]
+        r_old = old_check.run("main", runner, DEFAULTS, cwd=d,
+                              package_dir="apps/api", links=["apps/api/node_modules"])
+        self.assertEqual(r_old["outcome"], "noticed", r_old)
+        self.assertEqual(r_old["test_files"], ["apps/api/tests/test_calc.py"])
+        self.assertTrue((nm / "dep.py").is_file(), "untracked linked folder must stay intact after cleanup")
+        # Running from a brand-new test folder (missing on main) with no new options still copies tests and flags unnoticed
+        d_newtests = repo(
+            {"calc.py": "def f(x):\n    return x\n"},
+            {"calc.py": "def f(x):\n    return x + 1\n", "tests/test_calc.py": "assert True\n"},
+        )
+        r_nt = old_check.run("main", [sys.executable, "test_calc.py"], DEFAULTS, cwd=d_newtests / "tests")
+        self.assertEqual((r_nt["outcome"], old_check.flagged(r_nt)), ("unnoticed", True), r_nt)
+        # Missing package folder on HEAD skips cleanly
+        r_new = old_check.run("main", [sys.executable, "-c", "pass"], DEFAULTS, cwd=d, package_dir="apps/newpkg")
+        self.assertEqual((r_new["outcome"], old_check.flagged(r_new)), ("unnoticed", True), r_new)
+        # Staged-but-uncommitted file under a --link folder is refused by _resolve_links
+        (d / "apps/api/staged_dir").mkdir()
+        (d / "apps/api/staged_dir/f.txt").write_text("x\n")
+        subprocess.run(["git", "add", "apps/api/staged_dir/f.txt"], cwd=d, check=True)
+        with self.assertRaises(Fail):
+            old_check.run("main", runner, DEFAULTS, cwd=d, package_dir="apps/api", links=["apps/api/staged_dir"])
+        subprocess.run(["git", "reset", "-q", "HEAD", "--", "apps/api/staged_dir/f.txt"], cwd=d, check=True)
+        # Config-driven break_check scopes candidates to apps/api (ignoring apps/web/other.py & apps/newpkg/mod.py)
+        cfg = dict(DEFAULTS, package_dir="apps/api", link_into_trees=["apps/api/node_modules"])
+        b_cmd = [sys.executable, "-c",
+                 "import sys, runpy; sys.path[:0] = ['.', 'node_modules']; runpy.run_path('tests/test_calc.py')"]
+        r_brk = break_check.run("main", b_cmd, cfg, cwd=d, samples=5)
+        self.assertEqual((r_brk["candidates"], r_brk["noticed"], r_brk["unnoticed"]), (1, 1, 0), r_brk)
+        # Refuse tracked paths, .git, escaping paths, symlinks, overlapping links, and missing dirs
+        ext = Path(tempfile.mkdtemp(prefix="overbuilt-ext-"))
+        MADE.append(ext)
+        (d / "apps/api/ext_link").symlink_to(ext)
+        for bad_links in (["apps/api/tests"], [".git"], ["../outside"], ["/etc"], ["apps/api/ext_link"],
+                          ["apps/api/missing"], ["apps/api", "apps/api/node_modules"], ["apps/api/node_modules "]):
+            with self.assertRaises(Fail, msg=str(bad_links)):
+                old_check.run("main", runner, DEFAULTS, cwd=d, package_dir="apps/api", links=bad_links)
+        with self.assertRaises(Fail):
+            old_check.run("main", runner, DEFAULTS, cwd=d, package_dir=" apps/api")
+        # Without --package-dir, break_check keeps main's behavior even when cwd maps to a tracked in-repo symlink in HEAD
+        d_sym = repo(
+            {"src/calc.py": "def price(n):\n    return n\n",
+             "src/test_calc.py": "from calc import price\nassert price(2) == 2\n"},
+            {"src/calc.py": "def price(n):\n    return n + 1 if n >= 10 else n\n",
+             "src/test_calc.py": "from calc import price\nassert price(10) == 11\n"},
+        )
+        g_sym = lambda *a: subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a],
+            cwd=d_sym, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        (d_sym / "alias").symlink_to("src")
+        g_sym("add", "alias")
+        g_sym("commit", "-q", "-m", "track in-repo dir symlink")
+        (d_sym / "alias").unlink()
+        (d_sym / "alias").mkdir()  # uncommitted real folder in caller's tree; HEAD still tracks alias -> src
+        r_sym = break_check.run("main", [sys.executable, "-c",
+                                "import sys, runpy; sys.path.insert(0, '.'); runpy.run_path('test_calc.py')"],
+                                DEFAULTS, cwd=d_sym / "alias", samples=5)
+        self.assertEqual((r_sym["candidates"], r_sym["noticed"], r_sym["unnoticed"]), (1, 1, 0), r_sym)
+        # _unmount_links refuses to follow a parent dir swapped for a symlink to the host
+        wt = Path(tempfile.mkdtemp(prefix="overbuilt-wt-"))
+        host = Path(tempfile.mkdtemp(prefix="overbuilt-host-"))
+        MADE.extend([wt, host])
+        (host / "keep").symlink_to(ext)
+        (wt / "sub").mkdir()
+        copy_wt = break_check.Copy(wt)
+        mounted_wt: list[tuple[break_check.Copy, Path]] = []
+        break_check._mount_links(copy_wt, [(Path("sub/keep"), ext)], mounted_wt)
+        (wt / "sub/keep").unlink()
+        (wt / "sub").rmdir()
+        (wt / "sub").symlink_to(host)
+        break_check._unmount_links(mounted_wt)
+        self.assertTrue((host / "keep").is_symlink(), "_unmount_links must never unlink through a swapped parent")
+        # Tracked symlink that only escapes after mounting --link causes old_check to skip safely
+        d_esc = repo(base_files, {"apps/api/calc.py": "def price(n):\n    return n + 2\n"})
+        g_esc = lambda *a: subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a],
+            cwd=d_esc, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        g_esc("checkout", "-q", "main")
+        (d_esc / "apps/api/alias_dep.py").symlink_to("node_modules/dep.py")
+        g_esc("add", "apps/api/alias_dep.py")
+        g_esc("commit", "-q", "-m", "add tracked link on main")
+        g_esc("checkout", "-q", "-b", "feat-esc")
+        for rel_p, body in head_files.items():
+            p = d_esc / rel_p
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body)
+        g_esc("add", ".")
+        g_esc("commit", "-q", "-m", "change")
+        (d_esc / "apps/api/node_modules").mkdir()
+        (d_esc / "apps/api/node_modules/dep.py").write_text("OK = True\n")
+        r_esc = old_check.run("main", runner, DEFAULTS, cwd=d_esc,
+                              package_dir="apps/api", links=["apps/api/node_modules"])
+        self.assertEqual(r_esc["outcome"], "skipped", r_esc)
+        self.assertIn("leads out of the repository", r_esc["why"])
+        # Explicit --package-dir "." / "" / "./" is rejected in both old and break (config "" still means unset)
+        for bad_pkg in (".", "", "./", "./."):
+            with self.assertRaises(common.Fail, msg=f"old should reject package_dir={bad_pkg!r}"):
+                old_check.run("main", runner, DEFAULTS, cwd=d, package_dir=bad_pkg)
+            with self.assertRaises(common.Fail, msg=f"break should reject package_dir={bad_pkg!r}"):
+                break_check.run("main", runner, DEFAULTS, cwd=d, package_dir=bad_pkg)
+        with self.assertRaises(common.Fail):
+            common.clean_rel_path(".", "package_dir", allow_empty=True)
+        self.assertEqual(common.clean_rel_path("", "package_dir", allow_empty=True), "")
+        # Trailing-space worktree path (even beside a sibling without the trailing space) must not crash old or break
+        sp_parent = Path(tempfile.mkdtemp(prefix="overbuilt-sp-"))
+        MADE.append(sp_parent)
+        sp_plain = sp_parent / "project"
+        sp_space = sp_parent / "project "
+        sp_plain.mkdir()
+        g_sp = lambda cwd, *a: subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a],
+            cwd=cwd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        g_sp(sp_plain, "init", "-q", "-b", "main")
+        (sp_plain / "calc.py").write_text("def price(n):\n    return n + 1\n")
+        (sp_plain / "test_calc.py").write_text("import calc\nassert calc.price(1) == 2\n")
+        g_sp(sp_plain, "add", ".")
+        g_sp(sp_plain, "commit", "-q", "-m", "base")
+        g_sp(sp_plain, "worktree", "add", "-q", "-b", "feat-sp", str(sp_space), "main")
+        (sp_space / "calc.py").write_text("def price(n):\n    return n + 2\n")
+        g_sp(sp_space, "add", "calc.py")
+        g_sp(sp_space, "commit", "-q", "-m", "code only")
+        self.assertEqual(common.repo_root(sp_space), sp_space.resolve())
+        r_sp_old = old_check.run("main", [sys.executable, "test_calc.py"], DEFAULTS, cwd=sp_space)
+        self.assertEqual(r_sp_old["outcome"], "skipped", r_sp_old)
+        # With no new options, implicit cwd resolution stays deferred until after early returns (matches main)
+        below_cwd = sp_space / "sub"
+        below_cwd.mkdir()
+        from unittest.mock import patch
+        with patch.object(common, "repo_root", return_value=below_cwd), \
+             patch.object(old_check, "repo_root", return_value=below_cwd):
+            r_below = old_check.run("main", [sys.executable, "test_calc.py"], DEFAULTS, cwd=sp_space)
+        self.assertEqual(r_below["outcome"], "skipped", r_below)
+        r_sp_break = break_check.run("main", [sys.executable, "-c",
+                                     "import calc; assert calc.price(1) == 3"], DEFAULTS, cwd=sp_space, samples=5)
+        self.assertEqual((r_sp_break["candidates"], r_sp_break["noticed"]), (1, 1), r_sp_break)
+        # break refuses running from inside a --link folder so mutations stay inside the temporary checkout
+        (sp_space / "untracked/tools").mkdir(parents=True)
+        with self.assertRaises(common.Fail):
+            break_check.run("main", [sys.executable, "-c", "pass"], DEFAULTS,
+                            cwd=sp_space / "untracked/tools", links=["untracked"])
+
     def test_default_globs_classify_checksums_and_e2e_scripts(self):
         for p in ("manifest.sha256", "release/hashes.sha256", "go.sum", "lib/hashes.sum", "docs/e2e-demo.mjs"):
             self.assertEqual(common.kind(p, common.DEFAULTS), "ignored", p)

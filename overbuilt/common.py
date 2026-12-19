@@ -37,6 +37,9 @@ DEFAULTS = {
     "words_min_words": 20,
     "package_dir": "",
     "link_into_trees": [],
+    "audit_allow_paths": [],
+    "gate_commands": [],
+    "process_carrier_branches": ["merge-train/*", "gh-readonly-queue/*"],
 }
 
 
@@ -159,6 +162,28 @@ def load_config(root: str | Path = ".") -> dict:
                     )
                 except Fail:
                     ok = False
+            elif key == "audit_allow_paths":
+                ok = isinstance(value, list) and all(
+                    isinstance(v, str)
+                    and v == v.strip()
+                    and not _CTRL.search(v)
+                    and "\\" not in v
+                    and not v.startswith("/")
+                    and not (len(v) >= 2 and v[1] == ":")
+                    and all(part not in ("..", ".git") for part in v.split("/"))
+                    and sum(ch.isalnum() for ch in v) >= 3
+                    for v in value
+                )
+            elif key == "gate_commands":
+                ok = isinstance(value, list) and all(
+                    isinstance(v, str) and bool(v.strip()) and not _CTRL.search(v)
+                    for v in value
+                )
+            elif key == "process_carrier_branches":
+                ok = isinstance(value, list) and all(
+                    isinstance(v, str) and bool(v.strip()) and v == v.strip() and not _CTRL.search(v)
+                    for v in value
+                )
             elif isinstance(want, list):
                 ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
             elif isinstance(want, int):
@@ -174,6 +199,10 @@ def load_config(root: str | Path = ".") -> dict:
             if not ok:
                 raise Fail(f".overbuilt.toml: '{key}' must be {_shape(key)}")
             cfg[key] = value
+            if key == "test_globs":
+                cfg["_explicit_test_globs"] = True
+            elif key == "gate_commands":
+                cfg["_explicit_gate_commands"] = True
     return cfg
 
 
@@ -187,16 +216,39 @@ def _shape(key: str) -> str:
         return "a repo-relative folder path (or empty string)"
     if key == "link_into_trees":
         return "a list of repo-relative folder paths"
+    if key == "audit_allow_paths":
+        return "a list of repo-relative path globs with at least 3 letters or digits and no '..' or '.git'"
+    if key == "gate_commands":
+        return "a list of non-empty gate command strings without control characters"
+    if key == "process_carrier_branches":
+        return "a list of non-empty branch glob patterns without control characters"
     if isinstance(want, list):
         return "a list of strings"
     return "a whole number above zero" if isinstance(want, int) else "a number above zero"
 
 
 _E2E_BASENAME_GLOBS = ("e2e-*.sh", "e2e-*.bash", "e2e-*.mjs", "e2e-*.cjs")
+_SOURCE_DIRS = frozenset({"src", "lib", "pkg", "app", "internal", "cmd"})
+_SCRIPT_DIRS = frozenset({"scripts", "script", "tools", "qa", "ci"})
+_DEFAULT_TEST_GLOB_SET = frozenset(DEFAULTS["test_globs"])
 
 
 def _match(path: str, globs: list[str]) -> bool:
     return any(fnmatch.fnmatch(path, g) for g in globs)
+
+
+def _uses_implicit_test_globs(cfg: dict) -> bool:
+    return not cfg.get("_explicit_test_globs") and frozenset(cfg["test_globs"]) == _DEFAULT_TEST_GLOB_SET
+
+
+def _is_source_path(path: str) -> bool:
+    for part in reversed(path.split("/")[:-1]):
+        low = part.lower()
+        if low in _SCRIPT_DIRS:
+            return False
+        if low in _SOURCE_DIRS:
+            return True
+    return False
 
 
 def kind(path: str, cfg: dict) -> str:
@@ -205,7 +257,11 @@ def kind(path: str, cfg: dict) -> str:
         return "test"
     if _match(path, cfg["ignore_globs"]):
         return "ignored"
-    if cfg["test_globs"] == DEFAULTS["test_globs"] and _match(path.rsplit("/", 1)[-1], _E2E_BASENAME_GLOBS):
+    if (
+        _uses_implicit_test_globs(cfg)
+        and not _is_source_path(path)
+        and _match(path.rsplit("/", 1)[-1], _E2E_BASENAME_GLOBS)
+    ):
         return "test"
     if _match(path, cfg["config_globs"]):
         return "config"

@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from overbuilt import break_check, common, old_check, process_check, rules_check, tests_check, words_check  # noqa: E402
+from overbuilt import audit_check, break_check, common, old_check, orphans_check, process_check, rules_check, tests_check, words_check  # noqa: E402
 from overbuilt.common import DEFAULTS, Fail, load_config  # noqa: E402
 
 
@@ -894,11 +894,17 @@ class Tests(unittest.TestCase):
     def test_default_globs_classify_checksums_and_e2e_scripts(self):
         for p in ("manifest.sha256", "release/hashes.sha256", "go.sum", "lib/hashes.sum", "docs/e2e-demo.mjs"):
             self.assertEqual(common.kind(p, common.DEFAULTS), "ignored", p)
-        for p in ("e2e-smoke.mjs", "scripts/e2e-login.mjs", "scripts/e2e-flow.sh", "scripts/e2e-run.bash",
-                  "scripts/e2e-check.cjs"):
+        for p in ("e2e-smoke.mjs", "scripts/e2e-login.mjs", "app/scripts/e2e-login.mjs", "apps/web/scripts/e2e-login.mjs",
+                  "scripts/e2e-flow.sh", "scripts/e2e-run.bash", "scripts/e2e-check.cjs"):
             self.assertEqual(common.kind(p, common.DEFAULTS), "test", p)
-        for p in ("e2e-service/main.py", "src/e2e-encryption.ts", "src/fixtures/routes.ts"):
+        for p in ("e2e-service/main.py", "src/e2e-encryption.ts", "src/e2e-encryption.mjs", "src/fixtures/routes.ts"):
             self.assertEqual(common.kind(p, common.DEFAULTS), "code", p)
+        # Reordered implicit defaults keep the e2e fallback; explicit test_globs in .overbuilt.toml replaces it
+        reordered = list(reversed(common.DEFAULTS["test_globs"]))
+        self.assertEqual(common.kind("scripts/e2e-login.mjs", dict(common.DEFAULTS, test_globs=reordered)), "test")
+        for globs in (common.DEFAULTS["test_globs"], reordered):
+            explicit = repo({".overbuilt.toml": f"test_globs = {json.dumps(globs)}\n"}, {"a.py": "x = 1\n"})
+            self.assertEqual(common.kind("scripts/e2e-login.mjs", load_config(explicit)), "code")
         # Existing user slash-free globs keep matching across directories (never narrowed)
         self.assertEqual(common.kind("tests/login.py", dict(common.DEFAULTS, test_globs=["test*"])), "test")
 
@@ -1076,6 +1082,334 @@ class Tests(unittest.TestCase):
         got_big, _ = old_check._classify_old_failure("fail", 1, adversarial, "fallback")
         self.assertEqual(got_big, "noticed")
         self.assertLess(time.monotonic() - t0, 0.5, "classification must stay linear on 50k-char adversarial lines")
+
+    def test_audit_check_flags_hygiene_defects_without_echoing_secrets_and_honours_allow_paths(self):
+        import contextlib, io, time
+        from overbuilt import cli
+        fake_gh = "ghp_" + "A1b2C3d4E5f6" * 3
+        fake_pem = "-" * 5 + "BEGIN RSA " + "PRIVATE KEY" + "-" * 5
+        pinned_sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+        dirty = repo(
+            {"README.md": "hi\n"},
+            {
+                ".github/workflows/ci.yml": (
+                    f"steps:\n  - uses: actions/checkout@v4 # tag\n"
+                    f"  - uses: org/repo/.github/workflows/reuse.yml@{fake_gh}\n"
+                    f"  - uses: actions/checkout@{pinned_sha}\n"
+                    "  - uses: ./local-action\n"
+                    "  - run: curl -fsSL https://example.invalid/install.sh | bash\n"
+                ),
+                ".github/actions/setup/action.yml": "runs:\n  steps:\n    - uses: actions/setup-python@v5\n",
+                ".env": "DEBUG=1\n",
+                ".env.example": "DEBUG=0\n",
+                "keys/id_ed25519.pub": "ssh-ed25519 AAAA\n",
+                "docs/install.md": "curl -fsSL https://example.invalid/install.sh | sh\n",
+                "app.py": f"KEY = '{fake_gh}'\nPEM = '{fake_pem}'\n",
+                "tests/fixtures/secret.pem": f"{fake_pem}\n",
+            },
+        )
+        cfg = {**DEFAULTS, "audit_allow_paths": ["tests/fixtures/*"]}
+        r = audit_check.run("main", cfg, dirty)
+        kinds = sorted(f["kind"] for f in r["findings"])
+        self.assertEqual(
+            kinds,
+            ["pipe_to_shell", "secret_material", "secret_material", "secret_material", "sensitive_file",
+             "unpinned_action", "unpinned_action", "unpinned_action"],
+            r,
+        )
+        self.assertEqual(r["files_checked"], 7)
+        self.assertEqual(r["files_skipped"], 1)
+        blob = audit_check.render(r) + json.dumps(r)
+        for hidden in (fake_gh, "secret.pem", ".env.example", "id_ed25519.pub", "docs/install.md", pinned_sha):
+            self.assertNotIn(hidden, blob)
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(dirty)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["audit", "--base", "main"]), 0)
+                self.assertEqual(cli.main(["audit", "--base", "main", "--strict", "--json"]), 1)
+                self.assertEqual(cli.main(["audit", "--base", "no-such-ref"]), 2)
+        finally:
+            os.chdir(old_cwd)
+
+        for bad in ('["*"]', '["C:/fixtures/*"]', '[".git/*"]', '["../outside/*"]'):
+            bad_cfg = repo({".overbuilt.toml": f"audit_allow_paths = {bad}\n"}, {"a.py": "x = 1\n"})
+            with self.assertRaises(Fail):
+                load_config(bad_cfg)
+
+        t0 = time.monotonic()
+        self.assertIsNone(audit_check._PIPE_SHELL_RE.search("curl " + "a" * 50000))
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+    def test_orphans_check_finds_unselected_and_gated_tests_and_reports_undetermined(self):
+        import contextlib, io
+        from overbuilt import cli
+        d = repo(
+            {"README.md": "hi\n"},
+            {
+                ".github/workflows/ci.yml": (
+                    "jobs:\n  test:\n    steps:\n"
+                    "      - run: |\n"
+                    "          pytest tests/unit --ignore=tests/unit/test_skip.py\n"
+                    "          cargo test\n"
+                    "          go test ./...\n"
+                    "          turbo build\n"
+                ),
+                "Cargo.toml": (
+                    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"
+                    "[[test]]\nname = \"live\"\npath = \"tests/live_test.rs\"\nrequired-features = [\"live\"]\n"
+                ),
+                "tests/unit/test_ok.py": "def test_ok(): assert True\n",
+                "tests/unit/test_skip.py": "def test_skip(): assert True\n",
+                "tests/slow/test_orphan.py": "def test_orphan(): assert True\n",
+                "tests/basic_test.rs": "fn test_basic() {}\n",
+                "tests/live_test.rs": "#![cfg(feature = \"live\")]\nfn test_live() {}\n",
+                "pkg/a_test.go": "package pkg\nfunc TestA() {}\n",
+                "pkg/int_test.go": "//go:build integration\n\npackage pkg\nfunc TestInt() {}\n",
+                "scripts/local-gate.sh": "cargo test --features live\ngo test -tags integration ./...\n",
+            },
+        )
+        r = orphans_check.run(DEFAULTS, d)
+        orphan_files = [o["file"] for o in r["orphans"]]
+        self.assertEqual(orphan_files, ["pkg/int_test.go", "tests/live_test.rs", "tests/slow/test_orphan.py", "tests/unit/test_skip.py"])
+        self.assertEqual(r["selected"], ["pkg/a_test.go", "tests/basic_test.rs", "tests/unit/test_ok.py"])
+        self.assertEqual(r["undetermined"], [])
+        self.assertEqual(r["flags"], [])
+        rendered = orphans_check.render(r)
+        self.assertIn("requires Rust feature(s) live", rendered)
+        self.assertIn("requires Go build tag(s) integration", rendered)
+
+        r_local = orphans_check.run(DEFAULTS, d, gate_script="scripts/local-gate.sh")
+        self.assertEqual([o["file"] for o in r_local["orphans"]], ["tests/slow/test_orphan.py", "tests/unit/test_skip.py"])
+
+        cfg_all = {**DEFAULTS, "gate_commands": ["pytest", "cargo test --all-features", "go test -tags integration ./..."]}
+        self.assertEqual(orphans_check.run(cfg_all, d)["orphans"], [])
+
+        with self.assertRaises(Fail):
+            orphans_check.run(DEFAULTS, d, gate_script="../escape.sh")
+
+        # Edge cases: malformed package.json/Cargo.toml shapes, folded YAML, cd scoping, npm arg forwarding,
+        # pytest node IDs, Cargo default features / root -p scoping, Go OR build tags, explicit empty gate_commands.
+        d2 = repo(
+            {"README.md": "hi\n"},
+            {
+                ".github/workflows/ci.yml": (
+                    "jobs:\n  t:\n    steps:\n"
+                    "      - run: >-\n"
+                    "          pytest\n"
+                    "          tests/a/test_one.py::test_x\n"
+                    "        shell: bash\n"
+                    "      - run: python -B -m pip install .\n"
+                    "      - run: |\n"
+                    "          cd sub\n"
+                    "          pytest tests/*.py --ignore-glob=tests/test_ig*\n"
+                    "      - run: npm test -- web/a.test.js\n"
+                    "      - run: cargo test\n"
+                    "      - run: go test -race ./...\n"
+                ),
+                "package.json": json.dumps({"scripts": {"test": "vitest run"}}),
+                "Cargo.toml": (
+                    "[package]\nname = \"root\"\nversion = \"0.1.0\"\n"
+                    "[workspace]\nmembers = [\"child\"]\n"
+                    "[features]\ndefault = [\"on\"]\non = [\"inner\"]\ninner = []\n"
+                ),
+                "child/Cargo.toml": "[package]\nname = \"child\"\nversion = \"0.1.0\"\ntest = true\n",
+                "tests/a/test_one.py": "def test_x(): pass\n",
+                "tests/b/test_two.py": "def test_y(): pass\n",
+                "sub/tests/test_sub.py": "def test_s(): pass\n",
+                "sub/tests/test_ig.py": "def test_ig(): pass\n",
+                "sub/tests/nested/test_deep.py": "def test_d(): pass\n",
+                "web/a.test.js": "test('a', () => {})\n",
+                "web/b.test.js": "test('b', () => {})\n",
+                "tests/default_feat_test.rs": "#![cfg(feature = \"inner\")]\nfn test_d() {}\n",
+                "child/tests/child_test.rs": "fn test_c() {}\n",
+                "pkg/or_test.go": "//go:build integration || e2e\n\npackage pkg\nfunc TestOr() {}\n",
+                "pkg/norace_test.go": "//go:build !race\n\npackage pkg\nfunc TestNoRace() {}\n",
+            },
+        )
+        r2 = orphans_check.run(DEFAULTS, d2)
+        self.assertEqual(r2["selected"], ["sub/tests/test_sub.py", "tests/a/test_one.py", "tests/default_feat_test.rs", "web/a.test.js"])
+        self.assertEqual([o["file"] for o in r2["orphans"]],
+                         ["child/tests/child_test.rs", "pkg/norace_test.go", "sub/tests/nested/test_deep.py",
+                          "sub/tests/test_ig.py", "tests/b/test_two.py", "web/b.test.js"])
+        self.assertTrue(any("pkg/or_test.go" in u for u in r2["undetermined"]), r2["undetermined"])
+        self.assertEqual(
+            sorted(orphans_check.run({**DEFAULTS, "gate_commands": ["cargo test -p root -p child"]}, d2)["selected"]),
+            ["child/tests/child_test.rs", "tests/default_feat_test.rs"],
+        )
+        self.assertIn("remainder undetermined", orphans_check.render({**r2, "orphans": []}))
+        for weird in ("tests/test_array[].py", "tests/[z-a]*.py", "tests/[]]*.py"):
+            self.assertFalse(orphans_check._matches_path_arg("tests/test_ok.py", weird))
+
+        # Monorepo opaque orchestrators (pnpm + turbo / --filter) stay undetermined instead of 100% false orphans,
+        # and non-test helper/config files inside tests/ are excluded from orphan candidates (#44).
+        d3 = repo(
+            {"README.md": "hi\n"},
+            {
+                ".github/workflows/ci.yml": (
+                    "jobs:\n  t:\n    steps:\n"
+                    "      - run: pnpm test\n"
+                    "      - run: pnpm --filter=web test:e2e\n"
+                    "      - run: pytest tests/testLogin.py\n"
+                ),
+                "package.json": json.dumps({"scripts": {"test": "turbo test"}}),
+                "apps/web/src/app.test.ts": "test('ok', () => {})\n",
+                "src/__tests__/login.ts": "test('login', () => {})\n",
+                "tests/testLogin.py": "def test_login(): pass\n",
+                "tests/test_missed.py": "def test_m(): pass\n",
+                "tests/e2e/package.json": "{}\n",
+                "tests/e2e/package-lock.json": "{}\n",
+                "tests/e2e/playwright.config.js": "export default {}\n",
+                "tests/e2e/serve.mjs": "console.log('hi')\n",
+                "tests/e2e/README.md": "# notes\n",
+                "tests/e2e/.gdignore": "\n",
+            },
+        )
+        r3 = orphans_check.run(DEFAULTS, d3)
+        self.assertEqual(r3["checked"], 4)
+        self.assertEqual(r3["selected"], ["tests/testLogin.py"])
+        self.assertEqual([o["file"] for o in r3["orphans"]], ["tests/test_missed.py"])
+        self.assertTrue(any("turbo test" in u for u in r3["undetermined"]), r3["undetermined"])
+        self.assertTrue(any("pnpm --filter=web test:e2e" in u for u in r3["undetermined"]), r3["undetermined"])
+        r_bun = orphans_check.run({**DEFAULTS, "gate_commands": ["bun apps/web/src/app.test.ts"]}, d3)
+        self.assertEqual(r_bun["selected"], ["apps/web/src/app.test.ts"])
+        zero_out = orphans_check.render({
+            "sources": [".github/workflows/ci.yml"], "commands": ["pnpm test"], "checked": 0,
+            "selected": [], "orphans": [], "undetermined": ["opaque gate"], "flags": [],
+        })
+        self.assertIn("nothing was checked", zero_out)
+        self.assertNotIn("all tracked test files matched", zero_out)
+        caveat_out = orphans_check.render({
+            "sources": [".github/workflows/ci.yml"], "commands": ["pytest -k fast"], "checked": 1,
+            "selected": ["tests/test_a.py"], "orphans": [], "undetermined": ["pytest filter '-k fast'"], "flags": [],
+        })
+        self.assertNotIn("all tracked test files matched", caveat_out)
+        self.assertIn("see undetermined notes", caveat_out)
+        (d2 / "package.json").write_text("[]\n")
+        (d2 / ".overbuilt.toml").write_text("gate_commands = []\n")
+        r_empty = orphans_check.run(load_config(d2), d2)
+        self.assertEqual((r_empty["commands"], r_empty["selected"]), ([], []))
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(d)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["tests", "--orphans", "--strict"]), 0)
+                self.assertEqual(cli.main(["tests", "--gate-script", "scripts/local-gate.sh"]), 2)
+        finally:
+            os.chdir(old_cwd)
+
+
+    def test_process_check_measures_waiting_times_and_summarizes_medians_without_flagging(self):
+        pr1 = {
+            "number": 10, "title": "t1", "additions": 20, "deletions": 0,
+            "files": [{"path": "app.py", "additions": 20, "deletions": 0}],
+            "createdAt": "2026-01-01T10:00:00Z", "mergedAt": "2026-01-01T11:45:00Z",
+            "comments": [
+                {"body": "please fix", "createdAt": "2026-01-01T10:30:00Z"},
+                {"body": "post-merge note", "createdAt": "2026-01-02T10:00:00Z"},
+            ],
+            "reviews": [{"body": "lgtm", "submittedAt": "2026-01-01T11:20:00Z"}],
+            "commits": [
+                {"committedDate": "2026-01-01T09:50:00Z"},
+                {"committedDate": "2026-01-01T10:35:00Z"},
+                {"committedDate": "2026-01-01T10:40:00Z"},
+                {"committedDate": "2026-01-01T11:25:00Z"},
+            ],
+        }
+        r1 = process_check.measure(pr1)
+        self.assertEqual(r1["first_response_minutes"], 30.0)
+        self.assertEqual(r1["fix_to_look_minutes"], [40.0, 20.0])
+        self.assertEqual(r1["fix_to_look_median_minutes"], 30.0)
+        self.assertEqual(r1["fix_to_look_worst_minutes"], [40.0, 20.0])
+        self.assertEqual(r1["ready_to_merge_minutes"], 105.0)
+        self.assertEqual(r1["waiting_share"], 0.857)
+        self.assertFalse(any("wait" in f for f in r1["flags"]), "wait metrics must stay informational")
+        self.assertIn("wait (info): first note 30m; fix-to-look median 30m (worst: 40m, 20m); ready-to-merge 105m (86% waiting)",
+                      process_check.render(r1))
+
+        unmerged = {**pr1, "number": 11, "mergedAt": None, "reviews": [],
+                    "comments": [{"body": "check", "createdAt": "2026-01-01T10:10:00Z"}],
+                    "commits": [{"committedDate": "2026-01-01T10:15:00Z"}]}
+        r2 = process_check.measure(unmerged)
+        self.assertEqual((r2["first_response_minutes"], r2["fix_to_look_minutes"], r2["ready_to_merge_minutes"], r2["waiting_share"]),
+                         (10.0, [], None, None))
+        self.assertEqual(r2["flags"], [])
+        no_pre_notes = {**pr1, "number": 12, "reviews": [], "commits": [],
+                        "comments": [{"body": "after merge", "createdAt": "2026-01-02T10:00:00Z"}]}
+        r3 = process_check.measure(no_pre_notes)
+        self.assertEqual((r3["first_response_minutes"], r3["ready_to_merge_minutes"], r3["waiting_share"], r3["flags"]),
+                         (None, 105.0, 1.0, []))
+
+        summary = process_check.summarize([r1, r2, r3])
+        self.assertEqual(summary["first_response_minutes"]["median"], 20.0)
+        self.assertEqual([w["number"] for w in summary["first_response_minutes"]["worst"]], [10, 11])
+        self.assertEqual(summary["fix_to_look_minutes"]["median"], 30.0)
+        self.assertEqual(summary["ready_to_merge_minutes"]["median"], 105.0)
+        self.assertIn("process summary (3 of 3 PRs, 0 carriers skipped, info):", process_check.render_summary(summary))
+        self.assertIsNone(process_check._parse_ts("9999-12-31T23:59:59-01:00"))
+        skew = {**pr1, "number": 13, "reviews": [], "comments": [
+            {"body": "skewed", "createdAt": "2026-01-01T09:20:00Z"},
+            {"body": "real", "createdAt": "2026-01-01T10:20:00Z"},
+        ], "commits": [{"committedDate": "2026-01-01T09:30:00Z"}]}
+        r_skew = process_check.measure(skew)
+        self.assertEqual((r_skew["first_response_minutes"], r_skew["fix_to_look_minutes"]), (20.0, []))
+
+    def test_process_check_skips_merge_train_and_commit_subset_carriers_in_summaries(self):
+        a = process_check.measure({
+            "number": 20, "title": "a", "headRefName": "feat/a", "additions": 10, "deletions": 0,
+            "files": [{"path": "a.py", "additions": 10, "deletions": 0}],
+            "comments": [{"body": "word " * 50, "createdAt": "2026-01-01T10:10:00Z"}], "reviews": [],
+            "commits": [{"oid": "aaa1", "committedDate": "2026-01-01T09:50:00Z"}],
+            "createdAt": "2026-01-01T10:00:00Z", "mergedAt": "2026-01-01T10:20:00Z",
+        })
+        b = process_check.measure({
+            "number": 21, "title": "b", "headRefName": "feat/b", "additions": 20, "deletions": 0,
+            "files": [{"path": "b.py", "additions": 20, "deletions": 0}],
+            "comments": [{"body": "word " * 100, "createdAt": "2026-01-01T10:10:00Z"}], "reviews": [],
+            "commits": [{"oid": "bbb1", "committedDate": "2026-01-01T09:55:00Z"}],
+            "createdAt": "2026-01-01T10:00:00Z", "mergedAt": "2026-01-01T10:30:00Z",
+        })
+        rollup = process_check.measure({
+            "number": 22, "title": "train", "headRefName": "bot/batch-1", "additions": 30, "deletions": 0,
+            "files": [{"path": "a.py", "additions": 10, "deletions": 0}, {"path": "b.py", "additions": 20, "deletions": 0}],
+            "comments": [], "reviews": [],
+            "commits": [{"oid": "aaa1", "committedDate": "2026-01-01T09:50:00Z"},
+                        {"oid": "bbb1", "committedDate": "2026-01-01T09:55:00Z"}],
+            "createdAt": "2026-01-01T10:35:00Z", "mergedAt": "2026-01-01T10:40:00Z",
+        })
+        branch_train = process_check.measure({
+            "number": 23, "title": "queue", "headRefName": "gh-readonly-queue/main/pr-23", "additions": 40, "deletions": 0,
+            "files": [{"path": "c.py", "additions": 40, "deletions": 0}],
+            "comments": [], "reviews": [], "commits": [{"oid": "ccc1", "committedDate": "2026-01-01T10:00:00Z"}],
+            "createdAt": "2026-01-01T10:45:00Z", "mergedAt": "2026-01-01T10:50:00Z",
+        })
+        self.assertTrue(branch_train["carrier"])
+        self.assertEqual(branch_train["flags"], [])
+        self.assertIn("carrier (info):", process_check.render(branch_train))
+        marked = process_check.mark_carriers([a, b, rollup, branch_train])
+        self.assertEqual([m["carrier"] for m in marked], [False, False, True, True])
+        s = process_check.summarize([a, b, rollup, branch_train])
+        self.assertEqual((s["counted"], s["carriers_skipped"], s["carrier_numbers"]), (2, 2, [22, 23]))
+        self.assertEqual((s["changed_lines_total"], s["words_per_changed_line_median"]), (30, 5.0))
+        rendered = process_check.render_summary(s)
+        self.assertIn("2 of 4 PRs, 2 carriers skipped: #22, #23", rendered)
+        self.assertIn("30 changed lines total, median 5 words/line", rendered)
+        # Missing OIDs never infer overlap; duplicate PR numbers are deduplicated; legacy summaries render cleanly.
+        partial = process_check.measure({
+            "number": 24, "title": "partial", "headRefName": "feat/p", "additions": 5, "deletions": 0,
+            "files": [{"path": "p.py", "additions": 5, "deletions": 0}], "comments": [], "reviews": [],
+            "commits": [{"oid": "aaa1"}, {"committedDate": "2026-01-01T10:00:00Z"}],
+        })
+        self.assertEqual(partial["commit_oids"], [])
+        self.assertFalse(process_check.mark_carriers([a, partial])[1]["carrier"])
+        self.assertEqual(process_check.summarize([a, a])["changed_lines_total"], 10)
+        self.assertIn("process summary (1 of 1 PRs", process_check.render_summary({
+            "count": 1, "first_response_minutes": {"median": None, "worst": []},
+            "fix_to_look_minutes": {"median": None, "worst": []},
+            "ready_to_merge_minutes": {"median": None, "worst": []}, "waiting_share_median": None,
+        }))
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ import argparse
 import json
 import sys
 
-from . import __version__, break_check, old_check, process_check, rules_check, tests_check, words_check
+from . import __version__, audit_check, break_check, old_check, orphans_check, process_check, rules_check, tests_check, words_check
 from .common import Fail, load_config, repo_root, safe_text
 
 
@@ -24,6 +24,10 @@ def main(argv: list[str] | None = None) -> int:
 
     t = sub.add_parser("tests", parents=[common], help="test lines against code lines in this change, and padded tests")
     t.add_argument("--base", default="main", help="branch or commit to compare with (default: main)")
+    t.add_argument("--orphans", action="store_true",
+                   help="report tracked test files and Rust/Go gated targets that no CI or gate command selects (report-only)")
+    t.add_argument("--gate-script", metavar="PATH",
+                   help="optional repo-relative local gate script to scan alongside CI workflows (used with --orphans)")
 
     b = sub.add_parser("break", parents=[common], help="break changed lines on purpose; do the tests notice?")
     b.add_argument("--base", default="main")
@@ -42,8 +46,8 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument("command", nargs=argparse.REMAINDER,
                    help="-- then the test command; a {tests} argument becomes the changed test files")
 
-    p = sub.add_parser("process", parents=[common], help="review weight on one pull request (needs gh)")
-    p.add_argument("pr", help="pull request number or URL")
+    p = sub.add_parser("process", parents=[common], help="review weight and wait times on pull request(s) (needs gh)")
+    p.add_argument("pr", nargs="+", help="pull request number(s) or URL(s)")
     p.add_argument("--repo", help="owner/name, if not the current repository")
 
     w = sub.add_parser("words", parents=[common], help="sentences on a page that a visitor did not need")
@@ -53,13 +57,22 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("rules", parents=[common], help="line count of agent instruction files (AGENTS.md, CLAUDE.md, ...)")
 
+    au = sub.add_parser("audit", parents=[common], help="routine security hygiene checks on added diff lines")
+    au.add_argument("--base", default="main", help="branch or commit to compare with (default: main)")
+
     a = ap.parse_args(argv)
     try:
-        cfg = load_config(repo_root() if a.cmd in ("tests", "break", "old", "rules") else ".")
+        cfg = load_config(repo_root() if a.cmd in ("tests", "break", "old", "rules", "audit") else ".")
         flagged = False
         if a.cmd == "tests":
-            r = tests_check.run(a.base, cfg)
-            text, flagged = tests_check.render(r), bool(r["flags"])
+            if a.orphans:
+                r = orphans_check.run(cfg, gate_script=a.gate_script)
+                text, flagged = orphans_check.render(r), False
+            else:
+                if a.gate_script:
+                    raise Fail("--gate-script is only used with --orphans")
+                r = tests_check.run(a.base, cfg)
+                text, flagged = tests_check.render(r), bool(r["flags"])
         elif a.cmd == "break":
             cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
             r = break_check.run(a.base, cmd, cfg, samples=a.samples, seed=a.seed,
@@ -71,11 +84,23 @@ def main(argv: list[str] | None = None) -> int:
             r = old_check.run(a.base, cmd, cfg, package_dir=a.package_dir, links=a.link)
             text, flagged = old_check.render(r), old_check.flagged(r)
         elif a.cmd == "process":
-            r = process_check.run(a.pr, a.repo, cfg)
-            text, flagged = process_check.render(r), bool(r["flags"])
+            items = [process_check.run(pr_id, a.repo, cfg) for pr_id in a.pr]
+            if len(items) == 1:
+                r = items[0]
+                flagged = bool(r["flags"])
+                text = process_check.render(r)
+            else:
+                items = process_check.mark_carriers(items)
+                flagged = any(bool(item["flags"]) for item in items)
+                summary = process_check.summarize(items)
+                r = {"prs": items, "summary": summary}
+                text = "\n".join([*(process_check.render(i) for i in items), process_check.render_summary(summary)])
         elif a.cmd == "rules":
             r = rules_check.run(cfg)
             text, flagged = rules_check.render(r), bool(r["flags"])
+        elif a.cmd == "audit":
+            r = audit_check.run(a.base, cfg)
+            text, flagged = audit_check.render(r), bool(r["flags"])
         else:
             r, parts = {}, []
             for target in a.targets:

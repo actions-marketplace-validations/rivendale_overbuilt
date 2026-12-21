@@ -1,8 +1,10 @@
-"""Report-only diff check for routine security hygiene.
+"""Report-only diff check for routine security and CI workflow hygiene.
 
-Flags four concrete patterns in a pull request diff: unpinned GitHub Actions,
-sensitive file names, pipe-to-shell installs, and obvious private-key or
-credential headers. Never echoes matched secret values.
+Flags concrete patterns in a pull request diff: unpinned GitHub Actions,
+sensitive file names, pipe-to-shell installs, obvious private-key or
+credential headers, and CI workflow issues (`permissions: write-all`, missing
+`concurrency`, `cancel-in-progress: true` on Pages deploys, and missing
+job-level `timeout-minutes`). Never echoes matched secret values.
 """
 from __future__ import annotations
 
@@ -10,7 +12,7 @@ import fnmatch
 import re
 from pathlib import Path
 
-from .common import added_lines, changed_files, safe_text
+from .common import Fail, added_lines, changed_files, git_bytes, repo_root, safe_text
 
 _SHA40 = re.compile(r"^[0-9a-fA-F]{40}$")
 _USES_RE = re.compile(r"^[ \t]*(?:-[ \t]+)?uses[ \t]*:[ \t]*[\"']?([^\"'\s#]+)[\"']?[ \t]*$")
@@ -79,11 +81,268 @@ def _is_script_or_workflow(path: str) -> bool:
     return base.endswith(_SCRIPT_EXTS) or any(base.startswith(p) for p in _SCRIPT_PREFIXES)
 
 
+def _is_github_workflow(path: str) -> bool:
+    parts = path.split("/")
+    return (
+        len(parts) == 3
+        and parts[0] == ".github"
+        and parts[1] == "workflows"
+        and parts[-1].lower().endswith((".yml", ".yaml"))
+    )
+
+
 def _strip_yaml_comment(line: str) -> str:
     return _COMMENT_RE.sub("", line, count=1)
 
 
+_TOP_KEY_RE = re.compile(r"""^(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))[ \t]*:(.*)$""")
+_JOB_KEY_RE = re.compile(r"""^([ \t]+)(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))[ \t]*:(.*)$""")
+_PROP_KEY_RE = re.compile(r"""^[ \t]+(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))[ \t]*:(.*)$""")
+_WRITE_ALL_VAL_RE = re.compile(r"""^['\"]?write-all['\"]?$""", re.I)
+_CANCEL_TRUE_LINE_RE = re.compile(r"""^[ \t]+['\"]?cancel-in-progress['\"]?[ \t]*:[ \t]*['\"]?true['\"]?[ \t]*$""", re.I)
+_CANCEL_TRUE_INLINE_RE = re.compile(r"""['\"]?cancel-in-progress['\"]?[ \t]*:[ \t]*['\"]?true['\"]?(?=[ \t,}]|$)""", re.I)
+_WF_USES_RE = re.compile(r"""^[ \t]*(?:-[ \t]+)?(?:"uses"|'uses'|uses)[ \t]*:[ \t]*["']?([^"'\s#]+)["']?[ \t]*$""")
+_TRIGGER_EVENTS = frozenset({"pull_request", "pull_request_target", "push"})
+_PAGES_ACTIONS = ("actions/deploy-pages@", "actions/upload-pages-artifact@")
+
+
+def _inline_trigger_names(text: str) -> set[str]:
+    """Return top-level event names from an inline YAML `on:` scalar, sequence, or mapping."""
+    s = text.strip()
+    if (s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}")):
+        is_map = s.startswith("{")
+        inner = s[1:-1]
+        parts: list[str] = []
+        depth = 0
+        quote: str | None = None
+        buf: list[str] = []
+        for ch in inner:
+            if quote:
+                buf.append(ch)
+                if ch == quote:
+                    quote = None
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+            elif ch in "[{":
+                depth += 1
+                buf.append(ch)
+            elif ch in "]}":
+                if depth > 0:
+                    depth -= 1
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            parts.append("".join(buf))
+        names: set[str] = set()
+        for p in parts:
+            item = p.strip()
+            if not item:
+                continue
+            if is_map and ":" in item:
+                item = item.split(":", 1)[0].strip()
+            names.add(item.strip("\"'"))
+        return names
+    return {s.strip("\"'")}
+
+
+def _key_name(m: re.Match[str], start_group: int = 1) -> str:
+    return m.group(start_group) or m.group(start_group + 1) or m.group(start_group + 2)
+
+
+def _read_head_workflow(root: Path, path: str) -> list[str] | None:
+    """Read a tracked workflow from HEAD, refusing symlinks and avoiding working-tree drift."""
+    try:
+        entry = git_bytes(["--literal-pathspecs", "ls-tree", "HEAD", "--", path], root)
+    except Fail:
+        return None
+    if not entry or not entry.startswith((b"100644 ", b"100755 ")):
+        return None
+    try:
+        raw = git_bytes(["show", f"HEAD:{path}"], root)
+    except Fail:
+        return None
+    return raw.decode("utf-8", errors="replace").splitlines()
+
+
+def _has_pr_or_push_trigger(lines: list[str], on_line: int, on_rest: str) -> bool:
+    stripped_rest = on_rest.strip()
+    if stripped_rest:
+        return bool(_inline_trigger_names(stripped_rest) & _TRIGGER_EVENTS)
+    child_indent: int | None = None
+    for raw in lines[on_line:]:
+        clean = _strip_yaml_comment(raw)
+        if not clean.strip():
+            continue
+        item = clean.strip()
+        indent = len(clean) - len(clean.lstrip(" \t"))
+        if indent == 0 and not item.startswith("-"):
+            break
+        if child_indent is None:
+            child_indent = indent
+        if indent != child_indent:
+            continue
+        if item.startswith("-"):
+            ev = item[1:].strip().strip("\"'")
+            if ev in _TRIGGER_EVENTS:
+                return True
+        else:
+            km = _PROP_KEY_RE.match(clean)
+            if km and _key_name(km) in _TRIGGER_EVENTS:
+                return True
+    return False
+
+
+def _audit_workflow_file(root: Path, path: str, safe_path: str) -> list[dict]:
+    lines = _read_head_workflow(root, path)
+    if not lines:
+        return []
+
+    # Guard against partial snippets so only complete workflows undergo structural checks.
+    top_keys: dict[str, tuple[int, str]] = {}
+    for idx, raw in enumerate(lines, 1):
+        clean = _strip_yaml_comment(raw)
+        if not clean.strip() or raw[0] in (" ", "\t"):
+            continue
+        m = _TOP_KEY_RE.match(clean)
+        if m:
+            top_keys[_key_name(m)] = (idx, m.group(4))
+    if "on" not in top_keys or "jobs" not in top_keys:
+        return []
+
+    out: list[dict] = []
+    # 1. Top-level broad permissions: write-all (job-level checked inside job parsing below)
+    if "permissions" in top_keys:
+        perm_line, perm_rest = top_keys["permissions"]
+        if _WRITE_ALL_VAL_RE.match(perm_rest.strip()):
+            out.append({
+                "kind": "workflow_broad_permissions",
+                "file": safe_path,
+                "line": perm_line,
+                "detail": "workflow sets broad 'permissions: write-all' (scope to least privilege)",
+            })
+
+    # 2. Missing top-level concurrency on pull_request / push workflows
+    on_line, on_rest = top_keys["on"]
+    if _has_pr_or_push_trigger(lines, on_line, on_rest) and "concurrency" not in top_keys:
+        out.append({
+            "kind": "workflow_missing_concurrency",
+            "file": safe_path,
+            "line": on_line,
+            "detail": "pull_request/push workflow has no top-level concurrency group",
+        })
+
+    # 3. Parse job blocks under top-level jobs:
+    jobs_line = top_keys["jobs"][0]
+    jobs_indent: int | None = None
+    cur_job: tuple[str, int, list[tuple[int, str]]] | None = None
+    job_blocks: list[tuple[str, int, list[tuple[int, str]]]] = []
+    for idx, raw in enumerate(lines[jobs_line:], jobs_line + 1):
+        clean = _strip_yaml_comment(raw)
+        if not clean.strip():
+            continue
+        indent = len(clean) - len(clean.lstrip(" \t"))
+        if indent == 0:
+            break
+        if jobs_indent is None:
+            jobs_indent = indent
+        if indent == jobs_indent:
+            m = _JOB_KEY_RE.match(clean)
+            if m:
+                if cur_job is not None:
+                    job_blocks.append(cur_job)
+                cur_job = (_key_name(m, 2), idx, [])
+                continue
+        if cur_job is not None:
+            cur_job[2].append((idx, clean))
+    if cur_job is not None:
+        job_blocks.append(cur_job)
+
+    # Track Pages actions from actual uses: entries (not substrings inside run: scripts).
+    is_pages = False
+    for raw in lines:
+        um = _WF_USES_RE.match(_strip_yaml_comment(raw))
+        if um and um.group(1).startswith(_PAGES_ACTIONS):
+            is_pages = True
+            break
+
+    # 3a. Job-level checks (permissions: write-all, missing timeout-minutes)
+    job_conc_cancel_lines: list[int] = []
+    for job_id, start_line, body in job_blocks:
+        prop_indents = [len(b) - len(b.lstrip(" \t")) for _, b in body if b.strip()]
+        if not prop_indents:
+            continue
+        prop_indent = min(prop_indents)
+        direct_keys: set[str] = set()
+        in_job_conc = False
+        for lineno, b in body:
+            if not b.strip():
+                continue
+            ind = len(b) - len(b.lstrip(" \t"))
+            if ind == prop_indent:
+                in_job_conc = False
+                km = _PROP_KEY_RE.match(b)
+                if not km:
+                    continue
+                kname, kval = _key_name(km), km.group(4).strip()
+                direct_keys.add(kname)
+                if kname == "permissions" and _WRITE_ALL_VAL_RE.match(kval):
+                    out.append({
+                        "kind": "workflow_broad_permissions",
+                        "file": safe_path,
+                        "line": lineno,
+                        "detail": "workflow sets broad 'permissions: write-all' (scope to least privilege)",
+                    })
+                elif kname == "concurrency":
+                    if kval:
+                        if _CANCEL_TRUE_INLINE_RE.search(kval):
+                            job_conc_cancel_lines.append(lineno)
+                    else:
+                        in_job_conc = True
+            elif in_job_conc and _CANCEL_TRUE_LINE_RE.match(b):
+                job_conc_cancel_lines.append(lineno)
+        if "runs-on" in direct_keys and "timeout-minutes" not in direct_keys:
+            out.append({
+                "kind": "workflow_missing_timeout",
+                "file": safe_path,
+                "line": start_line,
+                "detail": _redact(f"job '{job_id}' has no job-level timeout-minutes (default is 360)"),
+            })
+
+    # 4. Pages deploy workflow using cancel-in-progress: true (top-level or job-level, block or flow mapping)
+    if is_pages:
+        cancel_lines: list[int] = list(job_conc_cancel_lines)
+        if "concurrency" in top_keys:
+            c_line, c_rest = top_keys["concurrency"]
+            if c_rest.strip():
+                if _CANCEL_TRUE_INLINE_RE.search(c_rest):
+                    cancel_lines.append(c_line)
+            else:
+                for idx, raw in enumerate(lines[c_line:], c_line + 1):
+                    clean = _strip_yaml_comment(raw)
+                    if not clean.strip():
+                        continue
+                    if raw[0] not in (" ", "\t"):
+                        break
+                    if _CANCEL_TRUE_LINE_RE.match(clean):
+                        cancel_lines.append(idx)
+        for lineno in sorted(set(cancel_lines)):
+            out.append({
+                "kind": "workflow_pages_cancel_in_progress",
+                "file": safe_path,
+                "line": lineno,
+                "detail": "Pages deploy workflow uses 'cancel-in-progress: true' (can cancel an active deploy mid-publish; use false)",
+            })
+    return out
+
+
 def run(base: str, cfg: dict, cwd: str | Path = ".") -> dict:
+    root = repo_root(cwd)
     allow = cfg.get("audit_allow_paths") or []
     files = changed_files(base, cwd)
     added = added_lines(base, cwd)
@@ -96,13 +355,16 @@ def run(base: str, cfg: dict, cwd: str | Path = ".") -> dict:
             files_skipped += 1
             continue
         files_checked += 1
+        safe_path = _redact(path)
         if _is_sensitive_name(path):
             findings.append({
                 "kind": "sensitive_file",
-                "file": _redact(path),
+                "file": safe_path,
                 "line": None,
                 "detail": "sensitive file name in change",
             })
+        if _is_github_workflow(path):
+            findings.extend(_audit_workflow_file(root, path, safe_path))
 
     for path, rows in added.items():
         if _allowed(path, allow):
@@ -112,7 +374,7 @@ def run(base: str, cfg: dict, cwd: str | Path = ".") -> dict:
         safe_path = _redact(path)
         for lineno, text in rows:
             if workflow:
-                m = _USES_RE.match(_strip_yaml_comment(text))
+                m = _WF_USES_RE.match(_strip_yaml_comment(text))
                 if m:
                     ref = m.group(1)
                     if "@" in ref and not ref.startswith(("./", "docker://")):

@@ -1142,6 +1142,196 @@ class Tests(unittest.TestCase):
         self.assertIsNone(audit_check._PIPE_SHELL_RE.search("curl " + "a" * 50000))
         self.assertLess(time.monotonic() - t0, 0.2)
 
+    def test_audit_check_flags_ci_workflow_hygiene_and_pages_concurrency(self):
+        sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+        bad = repo(
+            {"README.md": "hi\n"},
+            {
+                ".github/workflows/bad-pr.yml": (
+                    "name: pr\n"
+                    "on:\n  pull_request:\n"
+                    "permissions: write-all\n"
+                    "jobs:\n"
+                    "  build:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    f"      - uses: actions/checkout@{sha}\n"
+                    "      - name: nested step timeout does not count as job timeout\n"
+                    "        timeout-minutes: 5\n"
+                    "        run: echo ok\n"
+                ),
+                ".github/workflows/bad-pages.yml": (
+                    "name: pages\n"
+                    "on:\n  push:\n    branches: [main]\n"
+                    "permissions:\n  contents: read\n  pages: write\n"
+                    "concurrency:\n  group: pages\n  cancel-in-progress: true\n"
+                    "jobs:\n"
+                    "  deploy:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    timeout-minutes: 15\n"
+                    "    steps:\n"
+                    f"      - uses: actions/deploy-pages@{sha}\n"
+                ),
+                ".github/workflows/clean-pr.yml": (
+                    "name: clean\n"
+                    "on:\n  pull_request:\n"
+                    "permissions:\n  contents: read\n"
+                    "concurrency:\n  group: clean-${{ github.ref }}\n  cancel-in-progress: true\n"
+                    "jobs:\n"
+                    "  test:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    timeout-minutes: 15\n"
+                    "    steps:\n"
+                    f"      - uses: actions/checkout@{sha}\n"
+                    "  reused:\n"
+                    f"    uses: org/repo/.github/workflows/reused.yml@{sha}\n"
+                ),
+                ".github/workflows/clean-pages.yml": (
+                    "name: clean-pages\n"
+                    "on:\n  push:\n    branches: [main]\n"
+                    "permissions:\n  contents: read\n  pages: write\n"
+                    "concurrency:\n  group: pages\n  cancel-in-progress: false\n"
+                    "jobs:\n"
+                    "  deploy:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    timeout-minutes: 15\n"
+                    "    steps:\n"
+                    f"      - uses: actions/deploy-pages@{sha}\n"
+                ),
+                ".github/workflows/clean-cron.yml": (
+                    "name: cron\n"
+                    "on:\n  schedule:\n    - cron: '0 6 * * *'\n"
+                    "permissions:\n  contents: read\n"
+                    "jobs:\n"
+                    "  run:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    timeout-minutes: 10\n"
+                    "    steps:\n"
+                    f"      - uses: actions/checkout@{sha}\n"
+                ),
+            },
+        )
+        r = audit_check.run("main", DEFAULTS, bad)
+        by_file = {}
+        for f in r["findings"]:
+            by_file.setdefault(f["file"], []).append(f["kind"])
+        self.assertEqual(
+            sorted(by_file[".github/workflows/bad-pr.yml"]),
+            ["workflow_broad_permissions", "workflow_missing_concurrency", "workflow_missing_timeout"],
+            r,
+        )
+        self.assertEqual(
+            by_file[".github/workflows/bad-pages.yml"],
+            ["workflow_pages_cancel_in_progress"],
+            r,
+        )
+        for clean in (
+            ".github/workflows/clean-pr.yml",
+            ".github/workflows/clean-pages.yml",
+            ".github/workflows/clean-cron.yml",
+        ):
+            self.assertNotIn(clean, by_file, r)
+
+        # Regressions: quoted keys, flow concurrency, token-shaped job id redaction,
+        # subdirectory cwd, symlink skip, heredoc permissions, dispatch input named push,
+        # and echo mentioning actions/deploy-pages.
+        fake_tok = "ghp_" + "A1b2C3d4E5f6" * 3
+        edge = repo(
+            {"sub/keep.txt": "ok\n"},
+            {
+                ".github/workflows/quoted-and-flow.yml": (
+                    "on: push\n"
+                    '"jobs":\n'
+                    f'  "{fake_tok}":\n'
+                    "    runs-on: ubuntu-latest\n"
+                    "    concurrency: { group: pages, cancel-in-progress: true }\n"
+                    "    steps:\n"
+                    f"      - uses: actions/deploy-pages@{sha}\n"
+                ),
+                ".github/workflows/heredoc-and-dispatch.yml": (
+                    "on:\n"
+                    "  workflow_dispatch:\n"
+                    "    inputs:\n"
+                    "      push:\n"
+                    "        type: boolean\n"
+                    "permissions:\n  contents: read\n"
+                    "jobs:\n"
+                    "  check:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    timeout-minutes: 10\n"
+                    "    concurrency: { group: check, cancel-in-progress: true }\n"
+                    "    steps:\n"
+                    f"      - uses: actions/checkout@{sha}\n"
+                    "      - run: |\n"
+                    "          echo actions/deploy-pages@v4\n"
+                    "          permissions: write-all\n"
+                ),
+            },
+        )
+        # Run from subdirectory to prove HEAD/repo_root resolution works regardless of cwd.
+        re_ = audit_check.run("main", DEFAULTS, edge / "sub")
+        eby = {}
+        for f in re_["findings"]:
+            eby.setdefault(f["file"], []).append(f["kind"])
+        self.assertEqual(
+            sorted(eby[".github/workflows/quoted-and-flow.yml"]),
+            ["secret_material", "workflow_missing_concurrency", "workflow_missing_timeout", "workflow_pages_cancel_in_progress"],
+            re_,
+        )
+        self.assertNotIn(".github/workflows/heredoc-and-dispatch.yml", eby, re_)
+        self.assertNotIn(fake_tok, audit_check.render(re_) + json.dumps(re_))
+
+        # Symlink workflow at HEAD is ignored (not followed).
+        sym_repo = repo({"README.md": "hi\n"}, {"target.yml": "on: push\njobs:\n  b:\n    runs-on: ubuntu-latest\n"})
+        target_wf = sym_repo / "target.yml"
+        sym_wf = sym_repo / ".github" / "workflows" / "sym.yml"
+        sym_wf.parent.mkdir(parents=True, exist_ok=True)
+        sym_wf.symlink_to(target_wf)
+        subprocess.run(["git", "-C", str(sym_repo), "add", ".github/workflows/sym.yml"], check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(sym_repo), "commit", "-m", "sym"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        self.assertEqual(audit_check.run("main", DEFAULTS, sym_repo)["findings"], [])
+
+        # Indentless sequence under on:, quoted "uses": for Pages action, and nested inline dispatch mapping.
+        final_edge = repo(
+            {"README.md": "hi\n"},
+            {
+                ".github/workflows/indentless-on.yml": (
+                    "on:\n"
+                    "- push\n"
+                    "jobs:\n"
+                    "  deploy:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    timeout-minutes: 10\n"
+                    "    concurrency: { group: pages, cancel-in-progress: true }\n"
+                    "    steps:\n"
+                    f'      - "uses": actions/deploy-pages@{sha}\n'
+                ),
+                ".github/workflows/inline-dispatch.yml": (
+                    "on: {workflow_dispatch: {inputs: {push: {type: boolean}}}}\n"
+                    "jobs:\n"
+                    "  check:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    timeout-minutes: 10\n"
+                    "    steps:\n"
+                    f"      - uses: actions/checkout@{sha}\n"
+                ),
+            },
+        )
+        fe = audit_check.run("main", DEFAULTS, final_edge)
+        fby = {}
+        for f in fe["findings"]:
+            fby.setdefault(f["file"], []).append(f["kind"])
+        self.assertEqual(
+            sorted(fby[".github/workflows/indentless-on.yml"]),
+            ["workflow_missing_concurrency", "workflow_pages_cancel_in_progress"],
+            fe,
+        )
+        self.assertNotIn(".github/workflows/inline-dispatch.yml", fby, fe)
+
     def test_orphans_check_finds_unselected_and_gated_tests_and_reports_undetermined(self):
         import contextlib, io
         from overbuilt import cli

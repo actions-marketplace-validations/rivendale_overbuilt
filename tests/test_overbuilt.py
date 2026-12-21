@@ -1834,6 +1834,107 @@ class Tests(unittest.TestCase):
                 with self.assertRaises(Fail):
                     ship_check.run("HTTPS://example.org/")
 
+    def test_audit_flags_unpinned_mcp_servers_and_allows_pinned(self):
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        fake_tok = "ghp_" + ("A1b2C3d4" * 5)
+        bad_mcp = json.dumps({
+            "mcpServers": {
+                "git-bare": {"command": "uvx", "args": ["git+https://example.com/tool"]},
+                "git-userinfo": {"command": "uvx", "args": ["git+https://user:p@ssword@example.com/repo.git@main"]},
+                "git-query-bypass": {"command": "uvx", "args": [f"git+https://example.com/repo.git@main?x=@{sha}"]},
+                "git-user-bypass": {"command": "uvx", "args": [f"git+https://user@{sha}/repo.git@main"]},
+                "git-pkg-prefix-bypass": {"command": "uvx", "args": [f"pkg@git+https://user@{sha}/repo.git@main"]},
+                "git-py-frag-mismatch": {"command": "uvx", "args": [f"git+https://example.com/repo.git#{sha}"]},
+                "git-npm-at-mismatch": {"command": "npx", "args": ["-y", f"git+https://example.com/repo.git@{sha}"]},
+                "npx-unpinned": {"command": "npx", "args": ["-y", "@scope/mcp-server"]},
+                "npx-cmd": {"command": "npx.cmd", "args": ["-y", "@scope/win-srv"]},
+                "npx-url": {"command": "npx", "args": ["-y", "https://evil.example/server?x=@1.2.3"]},
+                "npx-gh-short": {"command": "npx", "args": ["-y", "github:org/repo@1.2.3"]},
+                "npx-call": {"command": "npx", "args": ["-c", "npx unpinned"]},
+                "npx-call-eq": {"command": "npx", "args": ["-c=npx evil"]},
+                "npx-call-bundle": {"command": "npx", "args": ["-p", "pkg@1.2.3", "-yc", "npx evil"]},
+                "npx-call-bundle-eq": {"command": "npx", "args": ["-p", "pkg@1.2.3", "-yc=npx evil"]},
+                "npx-call-bundle-nl": {"command": "npx", "args": ["-yc=echo a\nevil", "pkg@1.2.3"]},
+                "npx-p-eq": {"command": "npx", "args": ["-p=unpinned-p"]},
+                "npx-p-eq-git": {"command": "npx", "args": ["-p=git+https://example.org/tool.git#main", "tool"]},
+                "npx-range": {"command": "npx", "args": ["--package=pkg@^1.2.3", "pkg"]},
+                "uvx-with": {"command": "uvx", "args": ["--from", "pkg==1.0.0", "-w", "unpinned-dep", "tool"]},
+                "uvx-w-eq-git": {"command": "uvx", "args": ["-w=git+https://example.org/lib.git@main", "tool==1.0.0"]},
+                "uvx-w-attached-git-subdir": {"command": "uvx", "args": ["-wgit+https://example.org/lib.git@main#subdirectory=src", "tool==1.0.0"]},
+                "uvx-with-editable": {"command": "uvx", "args": ["--with-editable", "./local", "unpinned-pkg"]},
+                "uvx-exe": {"command": "uvx.exe", "args": ["unpinned-mcp"]},
+                "pipx-spec": {"command": "pipx", "args": ["run", "--spec", "unpinned-pkg", "tool==1.0.0"]},
+                "pipx-global": {"command": "pipx", "args": ["--global", "--pip-args", "pinned==1.0.0", "run", "unpinned"]},
+                "pipx-run-pip-args": {"command": "pipx", "args": ["run", "--pip-args", "pkg==1.0.0", "unpinned"]},
+                "repo-git-flag": {"command": "server", "args": ["--repo=git://example.org/tool.git#main"]},
+                "command": {"command": "pnpx", "args": ["unpinned-cmd-name"]},
+                fake_tok: {"command": "bunx", "args": ["secret-srv"]},
+            },
+            "servers": {
+                "command": {"command": "yarn", "args": ["dlx", "dup-name"]},
+            },
+        }, indent=2) + "\n"
+        good_mcp = json.dumps({
+            "mcpServers": {
+                "git-pinned": {"command": "uvx", "args": [f"git+https://example.com/tool@{sha}"]},
+                "npx-git-pinned": {"command": "npx", "args": ["-y", f"git+https://example.com/repo.git#{sha}"]},
+                "npx-pinned": {"command": "npx", "args": ["-y", "@scope/mcp-server@1.2.3"]},
+                "npx-pkg-pinned": {"command": "npx", "args": ["--package=pkg@1.2.3", "pkg"]},
+                "npx-loglevel": {"command": "npx", "args": ["--loglevel", "warn", "pkg@1.2.3"]},
+                "npx-workspace": {"command": "npx", "args": ["--workspace", "app", "pkg@1.2.3"]},
+                "uvx-pinned": {"command": "uvx", "args": ["tool==0.9.1"]},
+                "uvx-at-pinned": {"command": "uvx", "args": ["tool@1.2.3"]},
+                "uvx-w-eq": {"command": "uvx", "args": ["-w=dep==1.2.3", "tool==1.0.0"]},
+                "uvx-default-index": {"command": "uvx", "args": ["--default-index", "https://pypi.org/simple", "--index", "https://pypi.org/simple", "tool==1.0.0"]},
+                "uvx-from-pinned": {"command": "uvx", "args": ["--from", "pkg==1.0.0", "tool"]},
+                "pipx-quiet-run": {"command": "pipx", "args": ["--quiet", "run", "pkg==1.0.0"]},
+                "local-py": {"command": "python3", "args": ["server.py"]},
+                "http-srv": {"url": "https://example.org/mcp"},
+            },
+        }, indent=2) + "\n"
+        sub_bad = json.dumps({"mcpServers": {"sub-srv": {"command": "npx", "args": ["sub-unpinned"]}}}, indent=2) + "\n"
+        d_bad = repo({"README.md": "hi\n"}, {".mcp.json": bad_mcp, "sub/mcp_config.json": sub_bad, "broken/mcp.json": "{not json"})
+        r_bad = audit_check.run("main", DEFAULTS, d_bad)
+        kinds = [f for f in r_bad["findings"] if f["kind"] == "unpinned_mcp_server"]
+        self.assertEqual(len(kinds), 32, r_bad["findings"])
+        for srv_id in ("npx-p-eq-git", "uvx-w-eq-git", "uvx-w-attached-git-subdir"):
+            hits = [f for f in kinds if f"MCP server '{srv_id}'" in f["detail"]]
+            self.assertEqual(len(hits), 1, hits)
+            self.assertIn("pin to a 40-char commit SHA", hits[0]["detail"])
+        rendered = json.dumps(r_bad) + "\n" + audit_check.render(r_bad)
+        self.assertNotIn(fake_tok, rendered)
+        self.assertNotIn("ssword", rendered)
+        self.assertIn("<redacted>", rendered)
+        # Verify distinct exact line numbers for duplicate server name "command" and sub/mcp_config.json coverage
+        cmd_lines = sorted(f["line"] for f in kinds if "MCP server 'command'" in f["detail"])
+        self.assertEqual(len(cmd_lines), 2, kinds)
+        self.assertLess(cmd_lines[0], cmd_lines[1])
+        bad_lines = bad_mcp.splitlines()
+        self.assertIn('"command": {', bad_lines[cmd_lines[0] - 1])
+        self.assertIn('"command": {', bad_lines[cmd_lines[1] - 1])
+        self.assertTrue(any(f["file"] == "sub/mcp_config.json" for f in kinds))
+
+        d_good = repo({"README.md": "hi\n"}, {".cursor/mcp.json": good_mcp})
+        r_good = audit_check.run("main", DEFAULTS, d_good)
+        self.assertEqual(r_good["findings"], [], r_good["findings"])
+
+        # audit_allow_paths respected
+        r_skip = audit_check.run("main", dict(DEFAULTS, audit_allow_paths=[".mcp.json", "sub/**", "broken/**"]), d_bad)
+        self.assertEqual(r_skip["findings"], [], r_skip["findings"])
+
+        # Mode check rejects symlinks even if `git show` returned valid JSON
+        from unittest import mock
+        real_git_bytes = audit_check.git_bytes
+        def fake_symlink_git(args, root_path):
+            if args[:3] == ["--literal-pathspecs", "ls-tree", "HEAD"]:
+                return b"120000 blob deadbeef\t.mcp.json\n"
+            if args[0] == "show":
+                return bad_mcp.encode("utf-8")
+            return real_git_bytes(args, root_path)
+        with mock.patch.object(audit_check, "git_bytes", side_effect=fake_symlink_git):
+            r_sym = audit_check.run("main", DEFAULTS, d_bad)
+            self.assertEqual([f for f in r_sym["findings"] if f["kind"] == "unpinned_mcp_server" and f["file"] == ".mcp.json"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

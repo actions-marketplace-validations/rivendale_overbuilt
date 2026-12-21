@@ -15,7 +15,7 @@ looks responsible. Together they slow every later change and bury what matters.
 | `overbuilt old` | Do the tests this change touched fail on the code as it was before? |
 | `overbuilt process` | How much review and waiting did pull request(s) carry for what they changed? |
 | `overbuilt words` | Which sentences on this page did a visitor not need? |
-| `overbuilt rules` | Are `AGENTS.md` / `CLAUDE.md` instruction files growing past their line budget? |
+| `overbuilt rules` | Are `AGENTS.md` / `CLAUDE.md` instruction files growing past their line budget, and does `DESIGN.md` carry YAML front matter within budget? |
 | `overbuilt audit` | Did this change add unpinned GitHub Actions, unpinned MCP server declarations (`git+`/`npx`/`uvx`), sensitive filenames, pipe-to-shell installs, token shapes, or CI workflow defects (missing `timeout-minutes` / `concurrency`, Pages `cancel-in-progress: true`, `permissions: write-all`)? |
 | `overbuilt ship` | Does a public page/build carry metadata, `og:image`, privacy/terms/contact links, safe headers, and zero exposed stacks or secrets? |
 
@@ -138,7 +138,7 @@ Known limits of `words`: abbreviations (such as `e.g.`, `U.S.`, or `Dr.`) split 
 overbuilt rules
 ```
 ```
-rules: AGENTS.md 72L, CLAUDE.md 134L (budget 100 lines)
+rules: AGENTS.md 72L, CLAUDE.md 134L, DESIGN.md 122L (budget 100 lines, design budget 200 lines)
   ! CLAUDE.md is 134 lines (budget 100): trim rules already enforced by guards or move checklists to on-demand skills
 ```
 
@@ -211,6 +211,8 @@ break_fail_codes = [1]               # exit codes that mean "a test failed"; [] 
 review_words_per_changed_line = 10   # before `process` flags a pull request
 agent_rule_line_budget = 100         # lines per agent instruction file before `rules` flags it
 agent_rule_files = ["AGENTS.md", "CLAUDE.md"] # root-relative files `rules` checks
+design_rule_line_budget = 200        # lines per DESIGN.md file before `rules` flags it
+design_rule_files = ["DESIGN.md"]    # root-relative design files `rules` checks for YAML front matter (delimiter + key: entries) and budget
 words_never_flag = [                 # required phrases `words` never flags (case-insensitive substring)
   "not investment advice", "member fdic", "privacy policy", "last updated",
 ]

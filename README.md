@@ -6,7 +6,7 @@ Coding agents finish the task and then keep going. They add a tenth test for the
 step for a one-line change, and a paragraph on the page explaining how the page was made. Each addition
 looks responsible. Together they slow every later change and bury what matters.
 
-`overbuilt` has eight checks for what was overbuilt and prints what it found. It decides nothing for you.
+`overbuilt` has nine checks for what was overbuilt and prints what it found (plus `overbuilt init` to scaffold a starter config and report-only workflow). It decides nothing for you.
 
 | Check | Question it answers |
 |---|---|
@@ -14,10 +14,10 @@ looks responsible. Together they slow every later change and bury what matters.
 | `overbuilt break` | If the changed code were wrong, would any test notice? |
 | `overbuilt old` | Do the tests this change touched fail on the code as it was before? |
 | `overbuilt check` | Run `tests`, `rules`, and `audit` together in one pass with a unified JSON envelope and exit code. |
-| `overbuilt process` | How much review and waiting did pull request(s) carry (`--stalled` lists open PRs awaiting response; `--leftovers` lists clean merged linked worktrees)? |
+| `overbuilt process` | How much review and waiting did pull request(s) carry (`--stalled` lists open PRs awaiting response; `--leftovers` lists clean merged linked worktrees; `--churn` reports merge-train aborts, rebase bounces, and conflict magnets; `--backlog` reports unlabeled/stale issues and open items on archived repos)? |
 | `overbuilt words` | Which sentences on this page did a visitor not need? |
 | `overbuilt rules` | Are `AGENTS.md` / `CLAUDE.md` within budget, do hard prohibitions have hook/CI enforcement, and does `DESIGN.md` carry YAML front matter within budget? |
-| `overbuilt audit` | Did this change add unpinned GitHub Actions, unpinned MCP servers (`git+`/`npx`/`uvx`), unpinned `Dockerfile` `FROM` digests, static `permissions.ask` entries shadowing dynamic hooks, sensitive filenames, pipe-to-shell installs, token shapes, or CI workflow defects (`timeout-minutes`, `concurrency`, `cancel-in-progress`, unfiltered deploy triggers, `permissions: write-all`)? |
+| `overbuilt audit` | Did this change add unpinned GitHub Actions, unpinned MCP servers (`git+`/`npx`/`uvx`), unpinned `Dockerfile` `FROM` digests, static `permissions.ask` entries shadowing dynamic hooks, sensitive filenames, pipe-to-shell installs, token shapes, duplicate unfiltered pre-push/CI test commands, or CI workflow defects (`timeout-minutes`, `concurrency`, `cancel-in-progress`, unfiltered deploy triggers, `permissions: write-all`)? |
 | `overbuilt ship` | Does a public page/build carry metadata, `og:image`, privacy/terms/contact links, safe headers, and zero exposed stacks or secrets? |
 
 Python 3.11 or later, standard library only. Works on any language's repository: it reads `git diff`.
@@ -28,7 +28,15 @@ Python 3.11 or later, standard library only. Works on any language's repository:
 pip install git+https://github.com/rivendale/overbuilt
 ```
 
+Once published to PyPI, you can also install or run directly with `uvx overbuilt check` or `pip install overbuilt`.
 Or clone it and run `python -m overbuilt` from the checkout.
+
+To scaffold a minimal `.overbuilt.toml` and report-only PR workflow in a repository:
+
+```sh
+overbuilt init --dry-run
+overbuilt init
+```
 
 ## Use
 
@@ -121,6 +129,8 @@ process: #482 changed 45 lines (code 15, test 0, config 8, other 22); 6 notes (c
 ```
 
 Needs the [GitHub CLI](https://cli.github.com/). Inline review comments are not counted. Wait times (`first_response_minutes`, `fix_to_look_minutes`, `ready_to_merge_minutes`, and `waiting_share`) are informational only and never raise flags; `first_response_minutes` measures from `createdAt` to the first non-empty comment or review summary (the author's included, like `notes`). Pass multiple PR numbers (`overbuilt process 480 481 482`) to print changed-line totals, median words per changed line, and wait medians/worst three; merge-train or roll-up PRs (head branch matching `process_carrier_branches`, or whose commits—when every commit carries an OID—all already appear in earlier or smaller PRs in the sample) are reported as `carrier` and excluded from batch sums and medians, with the skip count printed. Under `--json`, one PR returns a single object and multiple PRs return `{"prs": [...], "summary": {...}}`.
+
+`overbuilt process --churn` paginates GitHub GraphQL PR fetches in batches of 25 with bounded retries on transient `502`/`503`/`504`/truncated-JSON errors (preserving partial pages/warnings rather than aborting). Use `--carrier-branch <glob>` (repeatable) to override `process_carrier_branches`, `--include-drafts` / `--draft-label <label>` (repeatable) to include open draft queues in conflict-magnet detection, `--org <org>` to audit all active repos in an org, and `--config <path>` to load an explicit `.overbuilt.toml` outside a checkout.
 
 ```sh
 overbuilt words https://example.com/ ./dist/index.html
@@ -231,7 +241,9 @@ test_globs = ["tests/*", "*_test.*"] # replaces default test globs; see common.p
 ignore_globs = ["*.lock", "*.sha256", "*.sum", "generated/*"] # replaces default ignore globs (checksums, lockfiles, generated inventories)
 audit_allow_paths = ["tests/fixtures/*"] # repo-relative globs `audit` skips (e.g. planted-defect fixtures)
 gate_commands = []                       # optional explicit gate commands for `tests --orphans` (overrides workflow scan)
-process_carrier_branches = ["merge-train/*", "gh-readonly-queue/*"] # head branch globs treated as merge-train carriers
+process_carrier_branches = ["merge-train/*", "gh-readonly-queue/*", "steward/train/*", "train/*", "merge-queue/*"] # head branch globs treated as merge-train carriers
+conflict_magnet_include_drafts = false # include open draft PRs in `--churn` conflict-magnet detection
+conflict_magnet_draft_label = ""       # optional label restricting draft PRs included by `--churn`
 ```
 
 ## For your agents

@@ -5,8 +5,8 @@ import argparse
 import json
 import sys
 
-from . import __version__, audit_check, break_check, old_check, orphans_check, process_check, rules_check, ship_check, tests_check, words_check
-from .common import Fail, load_config, repo_root, safe_text
+from . import __version__, audit_check, break_check, init_cmd, old_check, orphans_check, process_check, rules_check, ship_check, tests_check, words_check
+from .common import DEFAULTS, Fail, _CTRL, load_config, load_config_file, repo_root, safe_text
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
@@ -49,11 +49,24 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("check", parents=[common], help="run tests, rules, and audit checks together")
     c.add_argument("--base", default="main", help="branch or commit to compare with (default: main)")
 
-    p = sub.add_parser("process", parents=[common], help="review weight, wait times, stalled PRs, or leftover worktrees")
+    p = sub.add_parser("process", parents=[common], help="review weight, wait times, stalled PRs, leftovers, churn, or backlog")
     p.add_argument("pr", nargs="*", help="pull request number(s) or URL(s)")
     p.add_argument("--repo", help="owner/name, if not the current repository")
+    p.add_argument("--org", help="GitHub organization/owner to scan with --backlog or --churn")
+    p.add_argument("--config", metavar="PATH", help="explicit .overbuilt.toml file (useful with --repo or --org)")
     p.add_argument("--stalled", action="store_true", help="list open non-draft PRs whose latest activity is a note (needs gh)")
     p.add_argument("--leftovers", action="store_true", help="list clean linked worktrees already merged into --base (report-only)")
+    p.add_argument("--churn", action="store_true", help="report merge-train aborts, rebase bounces, and conflict magnets (needs gh)")
+    p.add_argument("--backlog", action="store_true", help="report unlabeled/stale issues and open items on archived repos (needs gh)")
+    p.add_argument("--carrier-branch", action="append", default=None, metavar="GLOB",
+                   help="merge-train carrier branch glob for --churn; repeatable (overrides process_carrier_branches)")
+    p.add_argument("--include-drafts", action="store_true",
+                   help="include open draft PRs in conflict-magnet detection for --churn")
+    p.add_argument("--draft-label", action="append", default=None, metavar="LABEL",
+                   help="only include open draft PRs carrying this label in --churn (implies --include-drafts); repeatable")
+    p.add_argument("--window-days", type=int, default=60, help="lookback window in days for --churn (default: 60)")
+    p.add_argument("--limit", type=int, default=100, help="max PRs to inspect for --churn (default: 100)")
+    p.add_argument("--stale-days", type=int, default=30, help="age threshold in days for --backlog (default: 30)")
     p.add_argument("--base", default="main", help="base ref for --leftovers (default: main)")
 
     w = sub.add_parser("words", parents=[common], help="sentences on a page that a visitor did not need")
@@ -69,10 +82,21 @@ def main(argv: list[str] | None = None) -> int:
     sh = sub.add_parser("ship", parents=[common], help="public-launch checks on URLs, HTML files, or build dirs")
     sh.add_argument("targets", nargs="+", help="URLs, HTML files, or build directories")
 
+    ini = sub.add_parser("init", parents=[common], help="write starter .overbuilt.toml and report-only PR workflow")
+    ini.add_argument("--force", action="store_true", help="overwrite existing starter files")
+    ini.add_argument("--dry-run", action="store_true", help="show what would be written without modifying files")
+
     a = ap.parse_args(argv)
     try:
-        need_repo = a.cmd in ("tests", "break", "old", "rules", "audit", "check") or (a.cmd == "process" and a.leftovers)
-        cfg = load_config(repo_root() if need_repo else ".")
+        need_repo = a.cmd in ("tests", "break", "old", "rules", "audit", "check", "init") or (a.cmd == "process" and a.leftovers)
+        if a.cmd == "init":
+            cfg = DEFAULTS
+        elif a.cmd == "process" and a.config is not None:
+            if not a.config.strip() or _CTRL.search(a.config):
+                raise Fail("--config must be a non-empty file path without control characters")
+            cfg = load_config_file(a.config, require_exists=True)
+        else:
+            cfg = load_config(repo_root() if need_repo else ".")
         flagged = False
         if a.cmd == "check":
             results: dict = {}
@@ -119,18 +143,69 @@ def main(argv: list[str] | None = None) -> int:
             r = old_check.run(a.base, cmd, cfg, package_dir=a.package_dir, links=a.link)
             text, flagged = old_check.render(r), old_check.flagged(r)
         elif a.cmd == "process":
-            if a.stalled and a.leftovers:
-                raise Fail("use only one of --stalled or --leftovers")
-            if (a.stalled or a.leftovers) and a.pr:
-                raise Fail("PR numbers cannot be combined with --stalled or --leftovers")
+            modes = [name for name, on in (("--stalled", a.stalled), ("--leftovers", a.leftovers), ("--churn", a.churn), ("--backlog", a.backlog)) if on]
+            if len(modes) > 1:
+                raise Fail(f"use only one of {', '.join(modes)}")
+            if modes and a.pr:
+                raise Fail(f"PR numbers cannot be combined with {modes[0]}")
+            if a.org is not None and not (a.backlog or a.churn):
+                raise Fail("--org is only used with --backlog or --churn")
+            if a.org is not None and a.repo is not None:
+                raise Fail("use only one of --org or --repo")
+            if a.org is not None and not a.org.strip():
+                raise Fail("--org must not be empty")
+            if a.repo is not None and not a.repo.strip():
+                raise Fail("--repo must not be empty")
+            if (a.carrier_branch is not None or a.include_drafts or a.draft_label is not None) and not a.churn:
+                raise Fail("--carrier-branch, --include-drafts, and --draft-label are only used with --churn")
+            if a.carrier_branch is not None and any(
+                not v.strip() or v != v.strip() or _CTRL.search(v) for v in a.carrier_branch
+            ):
+                raise Fail("--carrier-branch patterns must be non-empty without padding or control characters")
+            if a.draft_label is not None and any(
+                not v.strip() or v != v.strip() or _CTRL.search(v) for v in a.draft_label
+            ):
+                raise Fail("--draft-label values must be non-empty without padding or control characters")
+            if a.window_days < 1:
+                raise Fail("--window-days must be at least 1")
+            if not (1 <= a.limit <= 1000):
+                raise Fail("--limit must be between 1 and 1000")
+            if a.stale_days < 1:
+                raise Fail("--stale-days must be at least 1")
             if a.stalled:
                 r = process_check.run_stalled(a.repo)
                 text, flagged = process_check.render_stalled(r), bool(r["flags"])
             elif a.leftovers:
                 r = process_check.run_leftovers(a.base)
                 text, flagged = process_check.render_leftovers(r), bool(r["flags"])
+            elif a.churn:
+                if a.org is not None:
+                    r = process_check.run_churn_org(
+                        a.org,
+                        cfg,
+                        window_days=a.window_days,
+                        limit=a.limit,
+                        carrier_patterns=a.carrier_branch,
+                        include_drafts=a.include_drafts,
+                        draft_labels=a.draft_label or (),
+                    )
+                    text, flagged = process_check.render_churn_org(r), bool(r["flags"])
+                else:
+                    r = process_check.run_churn(
+                        a.repo,
+                        cfg,
+                        window_days=a.window_days,
+                        limit=a.limit,
+                        carrier_patterns=a.carrier_branch,
+                        include_drafts=a.include_drafts,
+                        draft_labels=a.draft_label or (),
+                    )
+                    text, flagged = process_check.render_churn(r), bool(r["flags"])
+            elif a.backlog:
+                r = process_check.run_backlog(org=a.org, repo=a.repo, stale_days=a.stale_days)
+                text, flagged = process_check.render_backlog(r), bool(r["flags"])
             elif not a.pr:
-                raise Fail("give PR number(s), --stalled, or --leftovers")
+                raise Fail("give PR number(s), --stalled, --leftovers, --churn, or --backlog")
             else:
                 items = [process_check.run(pr_id, a.repo, cfg) for pr_id in a.pr]
                 if len(items) == 1:
@@ -149,6 +224,9 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "audit":
             r = audit_check.run(a.base, cfg)
             text, flagged = audit_check.render(r), bool(r["flags"])
+        elif a.cmd == "init":
+            r = init_cmd.run(".", force=a.force, dry_run=a.dry_run)
+            text, flagged = init_cmd.render(r), False
         elif a.cmd == "ship":
             items = [ship_check.run(t) for t in a.targets]
             r = items[0] if len(items) == 1 else {"targets": items}

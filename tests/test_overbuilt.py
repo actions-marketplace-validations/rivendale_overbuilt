@@ -376,6 +376,47 @@ class Tests(unittest.TestCase):
         with self.assertRaises(Fail):
             rules_check.run(dict(DEFAULTS, agent_rule_files=["bad\x00name.md"]), d)
 
+    def test_rules_check_validates_design_md_budget_and_front_matter(self):
+        d_ok = repo({"DESIGN.md": "---\nname: Demo\n---\n# Design\n"}, {"README.md": "hi\n"})
+        r_ok = rules_check.run(DEFAULTS, d_ok)
+        self.assertEqual(r_ok["flags"], [])
+        self.assertEqual([(f["file"], f["lines"], f["yaml_front_matter"]) for f in r_ok["design_files"]],
+                         [("DESIGN.md", 4, True)])
+        self.assertIn("DESIGN.md 4L", rules_check.render(r_ok))
+
+        for content in (
+            "\ufeff---\nname: Bom\n---\n# Design\n",
+            "---\nname: Dots\n...\n# Design\n",
+        ):
+            d_var = repo({"DESIGN.md": content}, {"README.md": "hi\n"})
+            self.assertEqual(rules_check.run(DEFAULTS, d_var)["flags"], [], content)
+
+        for bad_fm in (
+            "---\n---\n# Empty\n",
+            "---\n   \n---\n# Whitespace\n",
+            "---\n# Heading\n\nProse only.\n---\n",
+            "   ---\nname: Indented\n   ---\n# Body\n",
+            "---\nname: Unclosed\n# Body\n",
+            "---\nname: Bad\u2028---\n# Body\n",
+        ):
+            d_fm = repo({"DESIGN.md": bad_fm}, {"README.md": "hi\n"})
+            self.assertTrue(any("missing YAML front matter" in f for f in rules_check.run(DEFAULTS, d_fm)["flags"]), bad_fm)
+
+        d_long = repo({"DESIGN.md": "---\nname: Long\n---\n" + "line\n" * 200}, {"README.md": "hi\n"})
+        long_flags = rules_check.run(DEFAULTS, d_long)["flags"]
+        self.assertEqual(len(long_flags), 1, long_flags)
+        self.assertIn("design budget 200", long_flags[0])
+
+        outside = Path(tempfile.mkdtemp(prefix="overbuilt-design-out-")) / "secret.md"
+        MADE.append(outside.parent)
+        outside.write_text("---\nname: Outside\n---\n")
+        d_sym = repo({"README.md": "base\n"}, {"README.md": "hi\n"})
+        (d_sym / "DESIGN.md").symlink_to(outside)
+        self.assertEqual(rules_check.run(DEFAULTS, d_sym)["design_files"], [])
+
+        with self.assertRaises(Fail):
+            rules_check.run(dict(DEFAULTS, design_rule_files=["../escape.md"]), d_ok)
+
     def test_tests_check_flags_mock_heavy_additions_and_lists_new_test_names(self):
         mock_test = ("def test_saves_order():\n    a = Mock()\n    b = MagicMock()\n"
                      "    c = patch('db.save')\n    d = patch('mail.send')\n    assert a is not None\n")
@@ -426,10 +467,19 @@ class Tests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stderr, "")
         self.assertIn("::stop-commands::", res.stdout)
+        self.assertIn("audit:", summary.read_text())
         self.assertIn("draft or note text", summary.read_text())
         body = [ln for ln in summary.read_text().splitlines() if ln and ln != "### overbuilt report"]
         self.assertTrue(body and all(ln.startswith("    ") for ln in body),
                         "every report line in the job summary is indented, so report text cannot leave the code block")
+        wf_dir = d / ".github" / "workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        (wf_dir / "ci.yml").write_text("jobs:\n  t:\n    steps:\n      - uses: actions/checkout@v4\n")
+        subprocess.run(["git", "add", ".github/workflows/ci.yml"], cwd=d, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "unpinned action"], cwd=d, check=True)
+        strict_res = subprocess.run(["bash", "-c", script], cwd=d, env={**env, "INPUT_STRICT": "true", "WORDS_TARGETS": ""}, capture_output=True, text=True)
+        self.assertEqual(strict_res.returncode, 1, strict_res.stdout + strict_res.stderr)
+        self.assertIn("unpinned GitHub Action", strict_res.stdout)
         env["WORDS_TARGETS"] = "https://example.com/\n"
         bad = subprocess.run(["bash", "-c", script], cwd=d, env=env, capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)

@@ -110,6 +110,45 @@ class Tests(unittest.TestCase):
                        cwd=d, check=True)
         r = break_check.run("main", [sys.executable, "flaky.py"], dict(DEFAULTS, break_samples=1), d)
         self.assertEqual((r["noticed"], r["unclear"]), (0, 1), r)
+        for bad_n in (0, -1):
+            with self.assertRaises(Fail, msg=bad_n):
+                break_check.run("main", [sys.executable, "-c", "pass"], DEFAULTS, d, samples=bad_n)
+        rendered_left = break_check.render({
+            "candidates": 0, "results": [], "noticed": 0, "unnoticed": 0,
+            "timeout": 0, "unclear": 0, "left_behind": "/tmp/stale tree",
+            "cleanup_note": "git worktree list failed; verify removal",
+        })
+        self.assertIn("git worktree list failed", rendered_left)
+        self.assertIn("git worktree remove --force '/tmp/stale tree'", rendered_left)
+        from unittest import mock
+        stale_tmp = Path(tempfile.mkdtemp(prefix="overbuilt-left-"))
+        MADE.append(stale_tmp)
+        with mock.patch.object(break_check.tempfile, "mkdtemp", return_value=str(stale_tmp)), \
+             mock.patch.object(break_check, "repo_root", return_value=d), \
+             mock.patch.object(break_check, "added_lines", return_value={}), \
+             mock.patch.object(break_check, "_resolve_links", return_value=[]), \
+             mock.patch.object(break_check, "git", side_effect=["", "worktree /other\n"]), \
+             mock.patch.object(break_check, "Copy", return_value=mock.Mock()), \
+             mock.patch.object(break_check, "_run", return_value=("pass", "")), \
+             mock.patch.object(break_check.shutil, "rmtree"), \
+             mock.patch.object(break_check.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            left_res = break_check.run("main", [sys.executable, "-c", "pass"], DEFAULTS, d)
+        self.assertEqual(left_res["left_behind"], str(stale_tmp))
+        self.assertFalse(left_res["left_registered"])
+        self.assertIn("exited 1", left_res["cleanup_note"])
+        self.assertIn(f": remove {stale_tmp}", break_check.render(left_res))
+        self.assertNotIn("git worktree remove --force", break_check.render(left_res))
+        gone_tmp = Path(tempfile.mkdtemp(prefix="overbuilt-gone-"))
+        with mock.patch.object(break_check.tempfile, "mkdtemp", return_value=str(gone_tmp)), \
+             mock.patch.object(break_check, "repo_root", return_value=d), \
+             mock.patch.object(break_check, "added_lines", return_value={}), \
+             mock.patch.object(break_check, "_resolve_links", return_value=[]), \
+             mock.patch.object(break_check, "git", side_effect=["", "worktree /other\n"]), \
+             mock.patch.object(break_check, "Copy", return_value=mock.Mock()), \
+             mock.patch.object(break_check, "_run", return_value=("pass", "")), \
+             mock.patch.object(break_check.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            gone_res = break_check.run("main", [sys.executable, "-c", "pass"], DEFAULTS, d)
+        self.assertEqual(gone_res["left_behind"], "")
 
     def test_old_check_tells_tests_that_need_the_change_from_tests_that_pass_without_it(self):
         was = SHOP.replace("100", "50")
@@ -447,6 +486,37 @@ class Tests(unittest.TestCase):
         for bad in ("https://example.com/", "../README.md", str(d / "ok.html"), "link.html"):
             with self.assertRaises(Fail, msg=bad):
                 words_check.read(bad, local_only=True, root=d)
+        from unittest import mock
+        for ssrf_url in ("http://127.0.0.1/", "http://169.254.169.254/latest/", "HTTPS://[::1]/"):
+            with self.assertRaisesRegex(Fail, "non-public", msg=ssrf_url):
+                words_check.read(ssrf_url)
+        with self.assertRaisesRegex(Fail, "percent-encoding|credentials"):
+            words_check.read("http://8.8.8.8%2eevil.example/")
+        with self.assertRaises(Fail) as cm_cred:
+            words_check.read("https://u:pw@example.org/")
+        self.assertNotIn("pw", str(cm_cred.exception))
+        import urllib.request as _ur
+        for rebind_url in ("http://example.org/", "https://example.org/"):
+            fake_sock = mock.MagicMock()
+            fake_sock.getpeername.return_value = ("127.0.0.1", 443)
+            with mock.patch.object(common, "validate_url", side_effect=lambda u, **kw: u), \
+                 mock.patch.object(_ur, "getproxies", return_value={}), \
+                 mock.patch("socket.create_connection", return_value=fake_sock):
+                with self.assertRaisesRegex(ValueError, "non-public", msg=rebind_url):
+                    common.open_url(_ur.Request(rebind_url), timeout=1)
+            fake_sock.close.assert_called_once()
+        with mock.patch.object(words_check, "_open_url") as m_open:
+            resp = mock.MagicMock()
+            resp.read.return_value = b"x" * (words_check._MAX_BODY_BYTES + 1)
+            m_open.return_value.__enter__.return_value = resp
+            with self.assertRaises(Fail) as cm:
+                words_check.read("https://u:pw@example.org/")
+            self.assertNotIn("pw", str(cm.exception))
+            self.assertIn("<redacted>", str(cm.exception))
+        with mock.patch.object(words_check, "_open_url", side_effect=OSError("fail https://u:p/w@example.org/")):
+            with self.assertRaises(Fail) as cm:
+                words_check.read("https://u:p/w@example.org/")
+            self.assertNotIn("p/w", str(cm.exception))
 
     def test_action_yml_is_valid_yaml_and_runs_cleanly_with_stop_commands(self):
         import os
@@ -1514,6 +1584,9 @@ class Tests(unittest.TestCase):
         self.assertTrue(any("pnpm --filter=web test:e2e" in u for u in r3["undetermined"]), r3["undetermined"])
         r_bun = orphans_check.run({**DEFAULTS, "gate_commands": ["bun apps/web/src/app.test.ts"]}, d3)
         self.assertEqual(r_bun["selected"], ["apps/web/src/app.test.ts"])
+        r_direct = orphans_check.run({**DEFAULTS, "gate_commands": ["node tests/e2e/serve.mjs"]}, d3)
+        self.assertIn("tests/e2e/serve.mjs", r_direct["selected"])
+        self.assertNotIn("tests/e2e/package.json", r_direct["selected"])
         zero_out = orphans_check.render({
             "sources": [".github/workflows/ci.yml"], "commands": ["pnpm test"], "checked": 0,
             "selected": [], "orphans": [], "undetermined": ["opaque gate"], "flags": [],

@@ -135,6 +135,203 @@ class TestsProcess(unittest.TestCase):
             "ready_to_merge_minutes": {"median": None, "worst": []}, "waiting_share_median": None,
         }))
 
+    def test_process_churn_reports_aborts_bounces_magnets_and_validates_inputs(self):
+        from datetime import datetime, timezone
+        from overbuilt import cli
+        now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        prs = [
+            # Rapid abort (10s, 0 failed checks) -> counted in abort rate + rapid_aborts
+            {"number": 1, "state": "CLOSED", "isDraft": False, "headRefName": "merge-train/1",
+             "createdAt": "2026-12-20T10:00:00Z", "closedAt": "2026-12-20T10:00:10Z", "mergedAt": None,
+             "statusCheckRollup": []},
+            # Aborted with CI failure -> counted in abort rate, NOT rapid_aborts
+            {"number": 2, "state": "CLOSED", "isDraft": False, "headRefName": "merge-train/2",
+             "createdAt": "2026-12-20T10:05:00Z", "closedAt": "2026-12-20T10:05:10Z", "mergedAt": None,
+             "statusCheckRollup": [{"conclusion": "FAILURE"}]},
+            # Merged carriers
+            {"number": 3, "state": "MERGED", "isDraft": False, "headRefName": "merge-train/3",
+             "createdAt": "2026-12-20T11:00:00Z", "mergedAt": "2026-12-20T11:10:00Z"},
+            {"number": 4, "state": "MERGED", "isDraft": False, "headRefName": "merge-train/4",
+             "createdAt": "2026-12-20T11:20:00Z", "mergedAt": "2026-12-20T11:30:00Z"},
+            # Out-of-window closed PR -> excluded from prs_checked
+            {"number": 5, "state": "CLOSED", "isDraft": False, "headRefName": "merge-train/old",
+             "createdAt": "2026-08-01T10:00:00Z", "closedAt": "2026-08-01T10:00:05Z", "mergedAt": None},
+            # Rebase bounce (history fallback) + open conflict magnets (including one >60d old open PR)
+            {"number": 6, "state": "OPEN", "isDraft": False, "headRefName": "feat/a",
+             "createdAt": "2026-12-21T10:00:00Z", "updatedAt": "2026-12-21T12:00:00Z",
+             "files": [{"path": "manifest.sha256"}],
+             "comments": [{"body": "r1", "createdAt": "2026-12-21T10:30:00Z"},
+                          {"body": "re-review", "createdAt": "2026-12-21T11:30:00Z"}],
+             "reviews": [],
+             "commits": [{"oid": "a" * 40, "committedDate": "2026-12-21T10:00:00Z", "messageHeadline": "feat"},
+                         {"oid": "b" * 40, "committedDate": "2026-12-21T11:00:00Z", "messageHeadline": "Merge branch 'main' into feat/a"}]},
+            {"number": 7, "state": "OPEN", "isDraft": False, "headRefName": "feat/b",
+             "createdAt": "2026-12-21T10:00:00Z", "updatedAt": "2026-12-21T10:00:00Z",
+             "files": [{"path": "manifest.sha256"}]},
+            {"number": 8, "state": "OPEN", "isDraft": False, "headRefName": "feat/old-open",
+             "createdAt": "2026-09-01T10:00:00Z", "updatedAt": "2026-09-01T10:00:00Z",
+             "files": [{"path": "a.py"}]},
+        ]
+        r = process_check.analyze_churn(prs, now=now)
+        self.assertEqual(r["prs_checked"], 6)
+        self.assertEqual((r["carrier_aborted"], r["carrier_total"], r["carrier_abort_rate"]), (2, 4, 0.5))
+        self.assertEqual([x["number"] for x in r["rapid_aborts"]], [1])
+        self.assertEqual([x["number"] for x in r["rebase_bounces"]], [6])
+        self.assertEqual(r["open_prs"], 3)
+        self.assertEqual(r["conflict_magnets"], [{"path": "manifest.sha256", "open_prs": 2, "share": 0.667}])
+        self.assertIn("conflict magnet manifest.sha256: 2/3 open PRs (67%)", process_check.render_churn(r))
+
+        # Local git zero-net-diff vs non-zero-net-diff verification
+        g = repo({"f.txt": "base\n"}, {"feat.txt": "feat\n"})
+        feat_sha = subprocess.check_output(["git", "-C", str(g), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(g), "checkout", "-q", "main"], check=True)
+        (g / "other.txt").write_text("other\n")
+        subprocess.run(["git", "-C", str(g), "add", "-A"], check=True)
+        commit(g, "main move")
+        subprocess.run(["git", "-C", str(g), "checkout", "-q", "-"], check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(g), "merge", "--no-ff", "-m", "Merge branch 'main'", "main"], check=True, stdout=subprocess.DEVNULL)
+        clean_merge_sha = subprocess.check_output(["git", "-C", str(g), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(g), "checkout", "-q", "-B", "dirty-branch", feat_sha], check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(g), "merge", "--no-ff", "--no-commit", "main"], check=True, stdout=subprocess.DEVNULL)
+        (g / "feat.txt").write_text("changed in merge\n")
+        subprocess.run(["git", "-C", str(g), "add", "-A"], check=True)
+        commit(g, "Merge branch 'main' dirty")
+        dirty_merge_sha = subprocess.check_output(["git", "-C", str(g), "rev-parse", "HEAD"], text=True).strip()
+        bounce_pr = {
+            "number": 9, "state": "MERGED", "headRefName": "feat/x",
+            "createdAt": "2026-12-21T09:00:00Z", "mergedAt": "2026-12-21T12:00:00Z",
+            "comments": [{"body": "ok", "createdAt": "2026-12-21T10:30:00Z"},
+                         {"body": "re-look", "createdAt": "2026-12-21T11:30:00Z"}],
+            "reviews": [],
+            "commits": [{"oid": feat_sha, "committedDate": "2026-12-21T10:00:00Z", "messageHeadline": "feat"},
+                        {"oid": clean_merge_sha, "committedDate": "2026-12-21T11:00:00Z", "messageHeadline": "Merge branch 'main'"}],
+        }
+        rb = process_check.analyze_churn([bounce_pr], now=now, cwd=g)["rebase_bounces"]
+        self.assertEqual(rb[0]["basis"], "zero-net-diff")
+        bounce_dirty = {**bounce_pr, "commits": [bounce_pr["commits"][0], {**bounce_pr["commits"][1], "oid": dirty_merge_sha}]}
+        self.assertEqual(process_check.analyze_churn([bounce_dirty], now=now, cwd=g)["rebase_bounces"], [])
+        # Even after merging the PR onto main, historical patch-id comparison still holds.
+        subprocess.run(["git", "-C", str(g), "checkout", "-q", "main"], check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(g), "merge", "--no-ff", "-m", "merge pr", clean_merge_sha], check=True, stdout=subprocess.DEVNULL)
+        self.assertTrue(process_check._is_zero_net_diff(feat_sha, clean_merge_sha, g))
+        self.assertFalse(process_check._is_zero_net_diff(feat_sha, dirty_merge_sha, g))
+        # A -> B -> M: explicit before_sha=A catches new feature commit B; B or "" matches M; invalid before_sha -> None.
+        subprocess.run(["git", "-C", str(g), "checkout", "-q", "-B", "abm", feat_sha], check=True)
+        (g / "b.txt").write_text("new feature B\n")
+        subprocess.run(["git", "-C", str(g), "add", "-A"], check=True)
+        commit(g, "feature B")
+        b_sha = subprocess.check_output(["git", "-C", str(g), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(g), "merge", "--no-ff", "-m", "Merge branch 'main'", "main"], check=True, stdout=subprocess.DEVNULL)
+        m_sha = subprocess.check_output(["git", "-C", str(g), "rev-parse", "HEAD"], text=True).strip()
+        self.assertFalse(process_check._is_zero_net_diff(feat_sha, m_sha, g))
+        self.assertTrue(process_check._is_zero_net_diff(b_sha, m_sha, g))
+        self.assertTrue(process_check._is_zero_net_diff("", m_sha, g))
+        self.assertIsNone(process_check._is_zero_net_diff("not-a-sha", m_sha, g))
+        # Double main-merge inside one review window: either order containing a dirty merge disqualifies the bounce.
+        for first_oid, second_oid in ((dirty_merge_sha, clean_merge_sha), (clean_merge_sha, dirty_merge_sha)):
+            double_pr = {
+                **bounce_pr,
+                "commits": [
+                    {"oid": feat_sha, "committedDate": "2026-12-21T10:00:00Z", "messageHeadline": "feat"},
+                    {"oid": first_oid, "committedDate": "2026-12-21T10:45:00Z", "messageHeadline": "Merge branch 'main'"},
+                    {"oid": second_oid, "committedDate": "2026-12-21T11:05:00Z", "messageHeadline": "Merge branch 'main'"},
+                ],
+            }
+            self.assertEqual(process_check.analyze_churn([double_pr], now=now, cwd=g)["rebase_bounces"], [])
+
+        # Historical 2025 bounce on recently merged PR is excluded; 125/501 (<25%) does not trigger; open carrier excluded.
+        old_bounce = {
+            "number": 10, "state": "MERGED", "headRefName": "feat/old-bounce",
+            "createdAt": "2025-01-01T00:00:00Z", "mergedAt": "2026-12-21T12:00:00Z",
+            "comments": [{"body": "r1", "createdAt": "2025-01-02T00:00:00Z"},
+                         {"body": "r2", "createdAt": "2025-01-04T00:00:00Z"}],
+            "reviews": [],
+            "commits": [{"oid": "c" * 40, "committedDate": "2025-01-01T00:00:00Z", "messageHeadline": "feat"},
+                        {"oid": "d" * 40, "committedDate": "2025-01-03T00:00:00Z", "messageHeadline": "Merge branch 'main'"}],
+        }
+        self.assertEqual(process_check.analyze_churn([old_bounce], now=now)["rebase_bounces"], [])
+        edge_carriers = [
+            {"number": n, "state": "CLOSED", "mergedAt": None, "headRefName": f"merge-train/{n}",
+             "createdAt": "2026-12-20T10:00:00Z", "closedAt": "2026-12-20T10:05:00Z"}
+            for n in range(125)
+        ] + [
+            {"number": 200 + n, "state": "MERGED", "mergedAt": "2026-12-20T10:10:00Z", "headRefName": f"merge-train/m{n}",
+             "createdAt": "2026-12-20T10:00:00Z"}
+            for n in range(376)
+        ] + [
+            {"number": 999, "state": "OPEN", "isDraft": False, "headRefName": "merge-train/open",
+             "createdAt": "2026-12-21T00:00:00Z", "files": [{"path": "manifest.sha256"}]}
+        ]
+        ec = process_check.analyze_churn(edge_carriers, now=now)
+        self.assertEqual((ec["carrier_total"], ec["open_prs"], ec["flags"]), (501, 0, []))
+        # Explicit empty process_carrier_branches is preserved.
+        from unittest import mock
+        with mock.patch.object(process_check, "fetch_churn", return_value=([], False)) as m_fc:
+            process_check.run_churn("org/repo", {**DEFAULTS, "process_carrier_branches": []})
+            self.assertEqual(m_fc.call_args.kwargs["carrier_patterns"], [])
+
+        # CLI validation & flag-injection refusal
+        with self.assertRaises(Fail):
+            process_check._validate_repo("-bad/repo")
+        with self.assertRaises(Fail):
+            process_check._validate_org("-bad-org")
+        import contextlib, io
+        for bad_argv in (
+            ["process", "--churn", "--window-days", "0"],
+            ["process", "--churn", "--limit", "1001"],
+            ["process", "--backlog", "--stale-days", "0"],
+            ["process", "--backlog", "--org", ""],
+            ["process", "--backlog", "--repo", ""],
+            ["process", "--backlog", "--org", "rivendale", "--repo", "rivendale/overbuilt"],
+        ):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(bad_argv), 2, bad_argv)
+
+    def test_process_backlog_flags_archived_items_and_unlabeled_or_stale_issues(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        repos = [
+            {"nameWithOwner": "org/archived", "isArchived": True},
+            {"nameWithOwner": "org/bloated", "isArchived": False},
+            {"nameWithOwner": "org/clean", "isArchived": False},
+        ]
+        issues = {
+            "org/archived": [{"number": 1, "labels": [], "updatedAt": "2026-10-01T00:00:00Z"}],
+            "org/bloated": [
+                {"number": n, "labels": [] if n <= 3 else [{"name": "bug"}],
+                 "updatedAt": "2026-10-01T00:00:00Z" if n <= 2 else "2026-12-20T00:00:00Z"}
+                for n in range(1, 6)
+            ],
+            "org/clean": [{"number": 1, "labels": [{"name": "bug"}], "updatedAt": "2026-12-21T00:00:00Z"}],
+        }
+        prs = {
+            "org/archived": [{"number": 2, "author": {"login": "app/dependabot"}, "headRefName": "dependabot/npm/a"}],
+            "org/bloated": [],
+            "org/clean": [],
+        }
+        r = process_check.analyze_backlog(repos, issues, prs, now=now, truncated=True)
+        self.assertEqual(len(r["flags"]), 2, r["flags"])
+        out = process_check.render_backlog(r)
+        self.assertIn("(truncated at 500)", out)
+        self.assertIn("org/archived [archived]: 1 issues", out)
+        self.assertIn("(1 auto)", out)
+        self.assertIn("org/bloated: 5 open issues (60% unlabeled, 40% >30d stale)", out)
+
+        # fetch_backlog skips issue queries when hasIssuesEnabled is False and only flags >500 as truncated.
+        from unittest import mock
+        exact_500 = [{"number": n, "labels": [{"name": "bug"}], "updatedAt": "2026-12-21T00:00:00Z"} for n in range(500)]
+        with mock.patch.object(process_check.subprocess, "run", side_effect=[
+            mock.MagicMock(returncode=0, stdout=json.dumps([
+                {"nameWithOwner": "org/no-issues", "isArchived": False, "hasIssuesEnabled": False},
+                {"nameWithOwner": "org/full", "isArchived": False, "hasIssuesEnabled": True},
+            ])),
+            mock.MagicMock(returncode=0, stdout="[]"),
+            mock.MagicMock(returncode=0, stdout=json.dumps(exact_500)),
+            mock.MagicMock(returncode=0, stdout="[]"),
+        ]):
+            _, ib, _, trunc = process_check.fetch_backlog(org="org")
+            self.assertEqual((ib["org/no-issues"], len(ib["org/full"]), trunc), ([], 500, False))
+
 
 
 if __name__ == "__main__":

@@ -110,6 +110,45 @@ class Tests(unittest.TestCase):
                        cwd=d, check=True)
         r = break_check.run("main", [sys.executable, "flaky.py"], dict(DEFAULTS, break_samples=1), d)
         self.assertEqual((r["noticed"], r["unclear"]), (0, 1), r)
+        for bad_n in (0, -1):
+            with self.assertRaises(Fail, msg=bad_n):
+                break_check.run("main", [sys.executable, "-c", "pass"], DEFAULTS, d, samples=bad_n)
+        rendered_left = break_check.render({
+            "candidates": 0, "results": [], "noticed": 0, "unnoticed": 0,
+            "timeout": 0, "unclear": 0, "left_behind": "/tmp/stale tree",
+            "cleanup_note": "git worktree list failed; verify removal",
+        })
+        self.assertIn("git worktree list failed", rendered_left)
+        self.assertIn("git worktree remove --force '/tmp/stale tree'", rendered_left)
+        from unittest import mock
+        stale_tmp = Path(tempfile.mkdtemp(prefix="overbuilt-left-"))
+        MADE.append(stale_tmp)
+        with mock.patch.object(break_check.tempfile, "mkdtemp", return_value=str(stale_tmp)), \
+             mock.patch.object(break_check, "repo_root", return_value=d), \
+             mock.patch.object(break_check, "added_lines", return_value={}), \
+             mock.patch.object(break_check, "_resolve_links", return_value=[]), \
+             mock.patch.object(break_check, "git", side_effect=["", "worktree /other\n"]), \
+             mock.patch.object(break_check, "Copy", return_value=mock.Mock()), \
+             mock.patch.object(break_check, "_run", return_value=("pass", "")), \
+             mock.patch.object(break_check.shutil, "rmtree"), \
+             mock.patch.object(break_check.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            left_res = break_check.run("main", [sys.executable, "-c", "pass"], DEFAULTS, d)
+        self.assertEqual(left_res["left_behind"], str(stale_tmp))
+        self.assertFalse(left_res["left_registered"])
+        self.assertIn("exited 1", left_res["cleanup_note"])
+        self.assertIn(f": remove {stale_tmp}", break_check.render(left_res))
+        self.assertNotIn("git worktree remove --force", break_check.render(left_res))
+        gone_tmp = Path(tempfile.mkdtemp(prefix="overbuilt-gone-"))
+        with mock.patch.object(break_check.tempfile, "mkdtemp", return_value=str(gone_tmp)), \
+             mock.patch.object(break_check, "repo_root", return_value=d), \
+             mock.patch.object(break_check, "added_lines", return_value={}), \
+             mock.patch.object(break_check, "_resolve_links", return_value=[]), \
+             mock.patch.object(break_check, "git", side_effect=["", "worktree /other\n"]), \
+             mock.patch.object(break_check, "Copy", return_value=mock.Mock()), \
+             mock.patch.object(break_check, "_run", return_value=("pass", "")), \
+             mock.patch.object(break_check.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            gone_res = break_check.run("main", [sys.executable, "-c", "pass"], DEFAULTS, d)
+        self.assertEqual(gone_res["left_behind"], "")
 
     def test_old_check_tells_tests_that_need_the_change_from_tests_that_pass_without_it(self):
         was = SHOP.replace("100", "50")
@@ -447,6 +486,37 @@ class Tests(unittest.TestCase):
         for bad in ("https://example.com/", "../README.md", str(d / "ok.html"), "link.html"):
             with self.assertRaises(Fail, msg=bad):
                 words_check.read(bad, local_only=True, root=d)
+        from unittest import mock
+        for ssrf_url in ("http://127.0.0.1/", "http://169.254.169.254/latest/", "HTTPS://[::1]/"):
+            with self.assertRaisesRegex(Fail, "non-public", msg=ssrf_url):
+                words_check.read(ssrf_url)
+        with self.assertRaisesRegex(Fail, "percent-encoding|credentials"):
+            words_check.read("http://8.8.8.8%2eevil.example/")
+        with self.assertRaises(Fail) as cm_cred:
+            words_check.read("https://u:pw@example.org/")
+        self.assertNotIn("pw", str(cm_cred.exception))
+        import urllib.request as _ur
+        for rebind_url in ("http://example.org/", "https://example.org/"):
+            fake_sock = mock.MagicMock()
+            fake_sock.getpeername.return_value = ("127.0.0.1", 443)
+            with mock.patch.object(common, "validate_url", side_effect=lambda u, **kw: u), \
+                 mock.patch.object(_ur, "getproxies", return_value={}), \
+                 mock.patch("socket.create_connection", return_value=fake_sock):
+                with self.assertRaisesRegex(ValueError, "non-public", msg=rebind_url):
+                    common.open_url(_ur.Request(rebind_url), timeout=1)
+            fake_sock.close.assert_called_once()
+        with mock.patch.object(words_check, "_open_url") as m_open:
+            resp = mock.MagicMock()
+            resp.read.return_value = b"x" * (words_check._MAX_BODY_BYTES + 1)
+            m_open.return_value.__enter__.return_value = resp
+            with self.assertRaises(Fail) as cm:
+                words_check.read("https://u:pw@example.org/")
+            self.assertNotIn("pw", str(cm.exception))
+            self.assertIn("<redacted>", str(cm.exception))
+        with mock.patch.object(words_check, "_open_url", side_effect=OSError("fail https://u:p/w@example.org/")):
+            with self.assertRaises(Fail) as cm:
+                words_check.read("https://u:p/w@example.org/")
+            self.assertNotIn("p/w", str(cm.exception))
 
     def test_action_yml_is_valid_yaml_and_runs_cleanly_with_stop_commands(self):
         import os
@@ -1514,6 +1584,9 @@ class Tests(unittest.TestCase):
         self.assertTrue(any("pnpm --filter=web test:e2e" in u for u in r3["undetermined"]), r3["undetermined"])
         r_bun = orphans_check.run({**DEFAULTS, "gate_commands": ["bun apps/web/src/app.test.ts"]}, d3)
         self.assertEqual(r_bun["selected"], ["apps/web/src/app.test.ts"])
+        r_direct = orphans_check.run({**DEFAULTS, "gate_commands": ["node tests/e2e/serve.mjs"]}, d3)
+        self.assertIn("tests/e2e/serve.mjs", r_direct["selected"])
+        self.assertNotIn("tests/e2e/package.json", r_direct["selected"])
         zero_out = orphans_check.render({
             "sources": [".github/workflows/ci.yml"], "commands": ["pnpm test"], "checked": 0,
             "selected": [], "orphans": [], "undetermined": ["opaque gate"], "flags": [],
@@ -1984,6 +2057,122 @@ class Tests(unittest.TestCase):
         with mock.patch.object(audit_check, "git_bytes", side_effect=fake_symlink_git):
             r_sym = audit_check.run("main", DEFAULTS, d_bad)
             self.assertEqual([f for f in r_sym["findings"] if f["kind"] == "unpinned_mcp_server" and f["file"] == ".mcp.json"], [])
+
+    def test_v04_audit_rules_process_and_check(self):
+        import io
+        from contextlib import redirect_stdout
+        from datetime import datetime, timezone
+        from overbuilt import cli
+
+        sha = "a" * 40
+        dig = "0" * 64
+        d = repo(
+            {"Dockerfile": "FROM python:3.11\n", "AGENTS.md": "NEVER leak keys.\n", "README.md": "ok\n"},
+            {
+                "Dockerfile": (
+                    f"FROM python:3.11\nFROM ${{REG}}/node:20\nFROM alpine:3.20@sha256:{dig} \\\n  AS build\n"
+                    f"FROM scratch\nFROM $BASE\nFROM build\nCOPY <<EOF /msg\nFROM here\nEOF\n"
+                    f'LABEL example="<<EOF"\nFROM \\\n# note\nalpine:3.20\n'
+                    f'RUN psql -c "SELECT * \\\n# note\nFROM users"\nFROM alpine:3\\\n@sha256:{dig}\n'
+                    f"FROM alpine:3.20@sha256:\\\n{dig}\n"
+                    f'RUN echo "<<EOF"\nFROM node:20\nCOPY <<EOF /m\nhi\nEOF\n'
+                    f'RUN MSG="use <<EOF here" true\nFROM node:20\nCOPY <<EOF /n\nhi\nEOF\n'
+                    f'RUN X="a " cat <<EOF\nFROM fake\nEOF\n'
+                    f"COPY <<EOF'' /p\nFROM fake2\nEOF\n"
+                    f"COPY <<\"O'Brien\" /q\nFROM fake3\nO'Brien\n"
+                ),
+                ".github/workflows/pr.yml": (
+                    "on:\n  pull_request:\npermissions:\n  contents: read\nconcurrency:\n  group: pr\n"
+                    f"jobs:\n  t:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@{sha}\n"
+                ),
+                ".github/workflows/push-scalar.yml": (
+                    "on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\nconcurrency:\n  group: ps\n"
+                    f"jobs:\n  t:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@{sha}\n"
+                    f"      - run: |\n          uses: docker/build-push-action@{sha}\n"
+                ),
+                ".github/workflows/pr-expr.yml": (
+                    "on:\n  pull_request:\npermissions:\n  contents: read\n"
+                    "concurrency:\n  group: pe\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+                    f"jobs:\n  t:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@{sha}\n"
+                ),
+                ".github/workflows/dep-bad.yml": (
+                    'on: {push: {branches: [main], tags: ["v*"]}}\npermissions:\n  contents: read\nconcurrency:\n  group: d\n'
+                    "jobs:\n  d:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n"
+                    "      - if: >-\n          github.ref == 'refs/heads/main'\n"
+                    f"        uses: docker/build-push-action@{sha}\n"
+                ),
+                ".github/workflows/dep-ok.yml": (
+                    'on: {push: {"paths": ["src/**"]}}\npermissions:\n  contents: read\nconcurrency:\n  group: d2\n'
+                    f"jobs:\n  d:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: docker/build-push-action@{sha}\n"
+                ),
+                ".claude/settings.json": '{\n  "hooks": {"PreToolUse": [{}]},\n  "permissions": {"ask": ["Bash(git:*)"]}\n}\n',
+                ".gemini/settings.json": "[" * 1500,
+            },
+        )
+        self.assertIsNone(audit_check._HEREDOC_TOK_RE.fullmatch("<<" + "A" * 64 + "."))
+        ra = audit_check.run("main", DEFAULTS, d)
+        by_kind: dict[str, list[dict]] = {}
+        for f in ra["findings"]:
+            by_kind.setdefault(f["kind"], []).append(f)
+        self.assertEqual([f["line"] for f in by_kind["unpinned_dockerfile_base"]], [2, 12, 23, 28])
+        self.assertEqual([f["file"] for f in by_kind["workflow_pr_no_cancel_in_progress"]], [".github/workflows/pr.yml"])
+        self.assertEqual([f["file"] for f in by_kind["workflow_unfiltered_deploy"]], [".github/workflows/dep-bad.yml"])
+        self.assertEqual([(f["file"], f["line"]) for f in by_kind["shadowed_guard_hook"]], [(".claude/settings.json", 3)])
+
+        d_plain = repo({"AGENTS.md": "NEVER leak keys.\n", ".github/PULL_REQUEST_TEMPLATE.md": "## Summary\n"}, {"a.py": "x = 1\n"})
+        rr_plain = rules_check.run(DEFAULTS, d_plain)
+        self.assertEqual(rr_plain["pr_template_has_decisions"], False)
+        self.assertTrue(any("hard-prohibition" in f for f in rr_plain["flags"]), rr_plain)
+        self.assertIn("Key Design Decisions", rules_check.render(rr_plain))
+        rr_ok = rules_check.run(DEFAULTS, d)
+        self.assertTrue(rr_ok["enforcement"])
+        self.assertEqual(rr_ok["files"][0]["hard_prohibitions"], 1)
+        self.assertEqual(rr_ok["flags"], [])
+
+        from unittest import mock
+        with mock.patch.object(process_check.subprocess, "run", side_effect=[
+            mock.Mock(returncode=0, stdout=json.dumps([{"number": 7, "isDraft": True}, {"number": 3, "isDraft": False}]), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps({"number": 3, "title": "parked", "comments": [{"body": "n1", "createdAt": "2026-12-20T00:00:00Z"}], "reviews": [], "commits": []}), stderr=""),
+        ]) as m_run:
+            fetched, trunc = process_check.fetch_open("org/repo")
+        self.assertEqual(([p["number"] for p in fetched], trunc, m_run.call_count), ([3], False, 2))
+        now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        st = process_check.find_stalled([
+            {"number": 1, "title": "draft", "isDraft": True, "comments": [{"body": "x", "createdAt": "2026-12-20T00:00:00Z"}], "commits": []},
+            {"number": 2, "title": "fixed", "comments": [{"body": "fix", "createdAt": "2026-12-21T00:00:00Z"}], "commits": [{"committedDate": "2026-12-21T01:00:00Z"}]},
+            {"number": 3, "title": "parked", "comments": [{"body": "n1", "createdAt": "2026-12-20T00:00:00Z"}], "reviews": [{"body": "n2", "submittedAt": "2026-12-22T00:00:00Z"}], "commits": [{"committedDate": "2026-12-19T00:00:00Z"}]},
+        ], now=now)
+        self.assertEqual([(p["number"], p["bounces"], p["idle_hours"]) for p in st["stalled"]], [(3, 2, 12.0)])
+        big_pr = {"number": 9, "title": "big", "body": "## Summary\n", "additions": 60, "deletions": 0,
+                  "files": [{"path": "app.py", "additions": 60, "deletions": 0}], "comments": [], "reviews": [], "commits": []}
+        self.assertIn("Key Design Decisions", process_check.render(process_check.measure(big_pr)))
+
+        wt_root = repo({"app.py": "x = 1\n"}, {"app.py": "x = 2\n"})
+        wt_merged = Path(tempfile.mkdtemp(prefix="overbuilt-wt-m-")) / "m"
+        wt_dirty = Path(tempfile.mkdtemp(prefix="overbuilt-wt-d-")) / "d"
+        MADE.extend([wt_merged.parent, wt_dirty.parent])
+        subprocess.run(["git", "worktree", "add", "--detach", str(wt_merged), "main"], cwd=wt_root, check=True, capture_output=True)
+        subprocess.run(["git", "worktree", "add", "--detach", str(wt_dirty), "main"], cwd=wt_root, check=True, capture_output=True)
+        (wt_dirty / "dirty.txt").write_text("wip")
+        idx_file = Path(subprocess.run(["git", "rev-parse", "--git-path", "index"], cwd=wt_merged, check=True, capture_output=True, text=True).stdout.strip())
+        before_mtime = idx_file.stat().st_mtime_ns
+        lo = process_check.run_leftovers("main", wt_root)
+        self.assertEqual([w["path"] for w in lo["leftovers"]], [str(wt_merged.resolve())])
+        self.assertEqual(idx_file.stat().st_mtime_ns, before_mtime)
+        subprocess.run(["git", "worktree", "remove", "--force", str(wt_merged)], cwd=wt_root, capture_output=True)
+        subprocess.run(["git", "worktree", "remove", "--force", str(wt_dirty)], cwd=wt_root, capture_output=True)
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(d_plain)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(["check", "--base", "main", "--json"]), 0)
+            self.assertIn("hard-prohibition", json.dumps(json.loads(buf.getvalue())["rules"]["flags"]))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["check", "--base", "main", "--strict"]), 1)
+        finally:
+            os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

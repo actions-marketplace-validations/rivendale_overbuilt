@@ -11,6 +11,7 @@ import io
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -354,6 +355,8 @@ def run(base: str, cmd: list[str], cfg: dict, cwd: str | Path = ".", samples: in
         seed: int = 0, package_dir: str | None = None, links: list[str] | None = None) -> dict:
     if not cmd:
         raise Fail("give the test command after --, for example: overbuilt break -- pytest -q")
+    if samples is not None and samples <= 0:
+        raise Fail("--samples must be a positive whole number")
     pkg = _resolve_package_dir(package_dir, cfg)
     pkg_prefix = pkg.as_posix() + "/" if pkg is not None else ""
     root = repo_root(cwd)
@@ -375,16 +378,25 @@ def run(base: str, cmd: list[str], cfg: dict, cwd: str | Path = ".", samples: in
             if n not in prose and (m := flip(t, p)):
                 candidates.append((p, n, t, m))
     random.Random(seed).shuffle(candidates)
-    picked = candidates[: samples or int(cfg["break_samples"])]
+    limit = samples if samples is not None else int(cfg["break_samples"])
+    picked = candidates[:limit]
     timeout = int(cfg["break_timeout"])
     codes = list(cfg.get("break_fail_codes") or [])
 
     tmp = Path(tempfile.mkdtemp(prefix="overbuilt-"))
     tree = tmp / "tree"
+    try:
+        canon_tree = str(tree.resolve())
+    except OSError:
+        canon_tree = str(tree)
     mounted: list[tuple[Copy, Path]] = []
     results = []
+    fail_exc: Fail | None = None
+    worktree_added = False
+    rm_rc = 0
     try:
         git([*NO_HOOKS, "worktree", "add", "--detach", str(tree), "HEAD"], cwd)
+        worktree_added = True
         copy = Copy(tree)
         # Run from the same place inside the copy as the user stood in the repository.
         here = tree / (pkg if pkg is not None else Path(cwd).resolve().relative_to(root.resolve()))
@@ -425,30 +437,66 @@ def run(base: str, cmd: list[str], cfg: dict, cwd: str | Path = ".", samples: in
                     if r["outcome"] == "noticed":
                         r["outcome"] = "unclear"
                         r["tests_said"] = "the unchanged code no longer passed afterwards: " + said
+    except Fail as e:
+        fail_exc = e
     finally:
         _unmount_links(mounted)
-        subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=cwd, capture_output=True,
-                       env=clean_env())
+        if worktree_added:
+            rm_rc = subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=cwd, capture_output=True,
+                                   env=clean_env()).returncode
         shutil.rmtree(tmp, ignore_errors=True)
+    left_behind = ""
+    left_registered = False
+    cleanup_note = ""
+    dir_left = tree.exists() or tmp.exists()
+    targets = {str(tree), canon_tree}
+    try:
+        listed = git(["worktree", "list", "--porcelain"], cwd)
+        listed_paths = {ln[9:] for ln in listed.splitlines() if ln.startswith("worktree ")}
+        if targets & listed_paths:
+            left_behind = str(tree)
+            left_registered = True
+            cleanup_note = f"git worktree remove exited {rm_rc}" if rm_rc != 0 else ""
+        elif dir_left:
+            left_behind = str(tmp)
+            left_registered = False
+            cleanup_note = f"git worktree remove exited {rm_rc}" if rm_rc != 0 else "temporary directory still exists"
+    except Fail:
+        if worktree_added or dir_left:
+            left_behind = str(tree)
+            left_registered = True
+            cleanup_note = "git worktree list failed; verify removal"
+    if fail_exc is not None:
+        if left_behind:
+            raise Fail(f"{fail_exc}; {_cleanup_msg(left_behind, left_registered, cleanup_note)}") from None
+        raise fail_exc
     count = lambda o: sum(r["outcome"] == o for r in results)
-    left = str(tree) in git(["worktree", "list", "--porcelain"], cwd)
     return {"candidates": len(candidates), "results": results, "noticed": count("noticed"),
             "unnoticed": count("unnoticed"), "timeout": count("timeout"), "unclear": count("unclear"),
-            "left_behind": str(tree) if left else ""}
+            "left_behind": left_behind, "left_registered": left_registered, "cleanup_note": cleanup_note}
+
+
+def _cleanup_msg(path: str, registered: bool, note: str) -> str:
+    n = f" ({safe_text(note)})" if note else ""
+    qpath = shlex.quote(safe_text(path))
+    if registered:
+        return f"a temporary worktree could not be removed{n}: git worktree remove --force {qpath}"
+    return f"a temporary directory could not be removed{n}: remove {qpath}"
 
 
 def render(r: dict) -> str:
     n = len(r["results"])
     if not n:
-        return f"break: no changed code line could be flipped ({r['candidates']} candidates)"
-    out = [f"break: broke {n} of {r['candidates']} changeable lines on purpose, one at a time; the tests "
-           f"failed for {r['noticed']}, stayed green for {r['unnoticed']}, timed out for {r['timeout']}, "
-           f"ended unclear for {r['unclear']}"]
-    for x in r["results"]:
-        mark = " " if x["outcome"] == "noticed" else "?" if x["outcome"] == "unclear" else "!"
-        out.append(f"  {mark} {x['outcome']:9} {safe_text(x['file'])}:{x['line']}  {safe_text(x['was'])}  ->  {safe_text(x['now'])}")
-        if x["tests_said"]:
-            out.append(f"              tests said: {safe_text(x['tests_said'])}")
+        out = [f"break: no changed code line could be flipped ({r['candidates']} candidates)"]
+    else:
+        out = [f"break: broke {n} of {r['candidates']} changeable lines on purpose, one at a time; the tests "
+               f"failed for {r['noticed']}, stayed green for {r['unnoticed']}, timed out for {r['timeout']}, "
+               f"ended unclear for {r['unclear']}"]
+        for x in r["results"]:
+            mark = " " if x["outcome"] == "noticed" else "?" if x["outcome"] == "unclear" else "!"
+            out.append(f"  {mark} {x['outcome']:9} {safe_text(x['file'])}:{x['line']}  {safe_text(x['was'])}  ->  {safe_text(x['now'])}")
+            if x["tests_said"]:
+                out.append(f"              tests said: {safe_text(x['tests_said'])}")
     if r["left_behind"]:
-        out.append(f"  a temporary worktree could not be removed: git worktree remove --force {safe_text(r['left_behind'])}")
+        out.append("  " + _cleanup_msg(r["left_behind"], bool(r.get("left_registered", True)), r.get("cleanup_note", "")))
     return "\n".join(out)

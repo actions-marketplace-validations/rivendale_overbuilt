@@ -13,10 +13,11 @@ looks responsible. Together they slow every later change and bury what matters.
 | `overbuilt tests` | How much test did this change add for how much code, which tests are new, and which look padded or mock-heavy? |
 | `overbuilt break` | If the changed code were wrong, would any test notice? |
 | `overbuilt old` | Do the tests this change touched fail on the code as it was before? |
-| `overbuilt process` | How much review and waiting did pull request(s) carry for what they changed? |
+| `overbuilt check` | Run `tests`, `rules`, and `audit` together in one pass with a unified JSON envelope and exit code. |
+| `overbuilt process` | How much review and waiting did pull request(s) carry (`--stalled` lists open PRs awaiting response; `--leftovers` lists clean merged linked worktrees)? |
 | `overbuilt words` | Which sentences on this page did a visitor not need? |
-| `overbuilt rules` | Are `AGENTS.md` / `CLAUDE.md` instruction files growing past their line budget, and does `DESIGN.md` carry YAML front matter within budget? |
-| `overbuilt audit` | Did this change add unpinned GitHub Actions, unpinned MCP server declarations (`git+`/`npx`/`uvx`), sensitive filenames, pipe-to-shell installs, token shapes, or CI workflow defects (missing `timeout-minutes` / `concurrency`, Pages `cancel-in-progress: true`, `permissions: write-all`)? |
+| `overbuilt rules` | Are `AGENTS.md` / `CLAUDE.md` within budget, do hard prohibitions have hook/CI enforcement, and does `DESIGN.md` carry YAML front matter within budget? |
+| `overbuilt audit` | Did this change add unpinned GitHub Actions, unpinned MCP servers (`git+`/`npx`/`uvx`), unpinned `Dockerfile` `FROM` digests, static `permissions.ask` entries shadowing dynamic hooks, sensitive filenames, pipe-to-shell installs, token shapes, or CI workflow defects (`timeout-minutes`, `concurrency`, `cancel-in-progress`, unfiltered deploy triggers, `permissions: write-all`)? |
 | `overbuilt ship` | Does a public page/build carry metadata, `og:image`, privacy/terms/contact links, safe headers, and zero exposed stacks or secrets? |
 
 Python 3.11 or later, standard library only. Works on any language's repository: it reads `git diff`.
@@ -81,8 +82,7 @@ which is necessary, not sufficient: `overbuilt break` is the check that answers 
 broken behaviour. When the old-code run fails before any test body executes (a missing import, collection
 error, or compile error), `old` reports `depends-on-change` instead of `noticed` and prints a matching
 failure line (or the last output line when a runner is unrecognised) so you can tell the difference.
-`depends-on-change` is always **flagged** (never quiet, and exits `1` under `--strict`): the classifier
-labels the likely cause rather than clearing a run, and `overbuilt break` is still what tests behaviour. `{tests}` becomes the
+`depends-on-change` detection is **best-effort** (for example, a bare `ModuleNotFoundError` at exit 1 may still read as `noticed`), and it is always **flagged** (never quiet, and exits `1` under `--strict`): the classifier labels the likely cause rather than clearing a run, and `overbuilt break` is still what tests behaviour. `{tests}` becomes the
 changed test files; leave it out and the whole command runs as written. The command is run twice in all: first on
 the change itself, where it has to pass, then on the old code, each within `break_timeout`. It skips,
 saying why, when the change touches no test file or no code file.
@@ -101,6 +101,14 @@ overbuilt old --base main --package-dir apps/api \
 # Cargo workspace (share CARGO_TARGET_DIR so temporary checkouts do not rebuild dependencies)
 CARGO_TARGET_DIR="$PWD/target" overbuilt break --base main --package-dir crates/core -- cargo test
 ```
+
+```sh
+overbuilt check --base main
+overbuilt process --stalled
+overbuilt process --leftovers --base main
+```
+
+`overbuilt check` runs `tests`, `rules`, and `audit` in one invocation. `process --stalled` lists open non-draft PRs whose latest activity is a review/comment with no commit since; `process --leftovers` inspects linked worktrees offline using `git --no-optional-locks status` (never deleting anything).
 
 ```sh
 overbuilt process 482
@@ -168,7 +176,7 @@ on **both** steps:
   with:
     fetch-depth: 0
     persist-credentials: false
-- uses: rivendale/overbuilt@b498d96b786c0ee97e7fc1cb32d30588f1d61be8 # v0.2.0 (ai-check-overbuilt)
+- uses: rivendale/overbuilt@3b22254f23b48b6fd9bb4f14b0d25926f398d96b # v0.4.0 (ai-check-overbuilt)
   continue-on-error: true
   timeout-minutes: 3
 ```
@@ -255,7 +263,7 @@ and [FIELD-NOTES.md](FIELD-NOTES.md) records multi-repo measurements, structural
   tracked link leads out of the repository.
 - `process` sees only the comments and review summaries on the pull request, and counts the author's too. Wait times measure from `createdAt` (or earliest commit if absent) to `mergedAt` and treat intervals ending in a post-open commit as active work and all other intervals as waiting; unmerged pull requests omit `ready_to_merge_minutes` and open-ended trailing fix waits.
 - `words` is pattern rules in English. A sentence it flags may be the reason your site exists; you decide.
-  It fetches whatever address you give it, and `--judge` hands the page's text to your model: use a model
+  URL fetches refuse non-public IPs (including redirects) and responses over 2 MB—pass a local file path for localhost or local builds—and `--judge` hands the page's text to your model: use a model
   command without tools for pages you do not control. HTML extraction uses Python's `html.parser`
   (unclosed skipped/raw-text blocks, non-empty `<math>`, declarative shadow `<template shadowrootmode>`,
   `<plaintext>`, double-escaped script `<!--`, and `<svg>` containing anything outside a fixed

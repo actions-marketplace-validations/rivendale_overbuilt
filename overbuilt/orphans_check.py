@@ -43,6 +43,9 @@ _OPAQUE = frozenset({
     "tox", "nox", "bazel", "buck", "buck2", "pants", "just", "task", "rake", "rspec", "mvn",
     "gradle", "./gradlew", "playwright", "cypress",
 })
+_XTASK_TEST_TASKS = frozenset({
+    "test", "tests", "ci", "check", "verify", "all", "test-all", "check-all", "ci-check",
+})
 
 
 def _read(root: Path, rel: str, limit: int = _MAX_READ) -> str | None:
@@ -539,7 +542,18 @@ def run(cfg: dict, cwd: str | Path = ".", gate_script: str | None = None) -> dic
     direct_targets = _direct_gate_paths(entries, tracked_set)
     test_files = sorted(p for p in tracked if _is_collectable_test(p, cfg, target_set, direct_targets))
     test_set = set(test_files)
-    commands = [f"(cd {w} && {c})" if w else c for w, c, _ in entries]
+
+    def _display_command(cmd_str: str) -> str:
+        toks = _tokenize(cmd_str)
+        if toks and toks[0].rsplit("/", 1)[-1] == "cargo" and toks[1:2] == ["xtask"]:
+            task = toks[2].lower() if len(toks) > 2 else ""
+            return f"cargo xtask {task}" if task in _XTASK_TEST_TASKS else "cargo xtask"
+        return cmd_str
+
+    commands = [
+        f"(cd {w} && {_display_command(c)})" if w else _display_command(c)
+        for w, c, _ in entries
+    ]
     undetermined = list(notes)
 
     if not entries:
@@ -648,6 +662,17 @@ def run(cfg: dict, cwd: str | Path = ".", gate_script: str | None = None) -> dic
                         for rel in test_files:
                             if rel in (cand, mod) or rel.startswith(cand + "/"):
                                 selected.add(rel)
+            continue
+
+        # cargo xtask (custom Rust workspace test/ci runner)
+        if hb == "cargo" and toks[1:2] == ["xtask"]:
+            task = toks[2].lower() if len(toks) > 2 else ""
+            if not task or task in _XTASK_TEST_TASKS:
+                opaque_langs.add("rs")
+                label = f"cargo xtask {task}" if task in _XTASK_TEST_TASKS else "cargo xtask"
+                undetermined.append(
+                    f"'{label}' delegates Rust tests (not resolved statically)"
+                )
             continue
 
         # cargo test
